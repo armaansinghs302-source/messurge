@@ -47,7 +47,10 @@ object NetworkModule {
                 // Allow runtime dev base URL switching cleanly
                 val original = chain.request()
                 val configuredBase = tokenStorage.getApiBaseUrl().toHttpUrlOrNull()
-                if (configuredBase != null && original.url.host != configuredBase.host) {
+                if (configuredBase != null && (original.url.scheme != configuredBase.scheme ||
+                        original.url.host != configuredBase.host ||
+                        original.url.port != configuredBase.port)
+                ) {
                     val newUrl = original.url.newBuilder()
                         .scheme(configuredBase.scheme)
                         .host(configuredBase.host)

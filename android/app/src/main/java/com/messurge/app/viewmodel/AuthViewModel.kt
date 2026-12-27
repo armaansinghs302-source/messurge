@@ -21,7 +21,8 @@ data class AuthUiState(
     val pendingEmail: String = "",
     val devVerificationHint: String? = null,
     val devResetHint: String? = null,
-    val onboardingCompleted: Boolean = false
+    val onboardingCompleted: Boolean = false,
+    val apiBaseUrl: String = ""
 )
 
 @HiltViewModel
@@ -32,10 +33,21 @@ class AuthViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(
         AuthUiState(
             isAuthenticated = repo.hasValidToken(),
-            onboardingCompleted = repo.isOnboardingCompleted()
+            onboardingCompleted = repo.isOnboardingCompleted(),
+            apiBaseUrl = repo.getApiBaseUrl()
         )
     )
     val uiState: StateFlow<AuthUiState> = _uiState.asStateFlow()
+
+    fun setApiBaseUrl(url: String) {
+        repo.setApiBaseUrl(url.trim())
+        _uiState.update {
+            it.copy(
+                apiBaseUrl = repo.getApiBaseUrl(),
+                message = "Backend API URL set to ${repo.getApiBaseUrl()}"
+            )
+        }
+    }
 
     fun clearFeedback() {
         _uiState.update { it.copy(error = null, message = null) }

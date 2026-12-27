@@ -168,6 +168,8 @@ fun LoginScreen(
     val state by authViewModel.uiState.collectAsState()
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var showServerDialog by remember { mutableStateOf(false) }
+    var serverUrlInput by remember(state.apiBaseUrl) { mutableStateOf(state.apiBaseUrl) }
 
     Column(
         modifier = Modifier
@@ -208,7 +210,17 @@ fun LoginScreen(
             modifier = Modifier.fillMaxWidth()
         )
         Spacer(Modifier.height(8.dp))
-        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "Server URL",
+                color = TextMuted,
+                fontSize = 12.sp,
+                modifier = Modifier.clickable { showServerDialog = true }
+            )
             Text(
                 "Forgot Password?",
                 color = ElectricBlue,
@@ -240,6 +252,42 @@ fun LoginScreen(
                 }
             )
         }
+    }
+
+    if (showServerDialog) {
+        AlertDialog(
+            onDismissRequest = { showServerDialog = false },
+            title = { Text("Backend Server URL") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Point this APK to your MESSURGE backend (e.g. https://your-api.onrender.com/api/v1/ or http://192.168.1.10:4000/api/v1/ for debug builds).",
+                        fontSize = 12.sp,
+                        color = TextMuted
+                    )
+                    OutlinedTextField(
+                        value = serverUrlInput,
+                        onValueChange = { serverUrlInput = it },
+                        label = { Text("API Base URL") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (serverUrlInput.isNotBlank()) {
+                        authViewModel.setApiBaseUrl(serverUrlInput)
+                    }
+                    showServerDialog = false
+                }) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showServerDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 }
 
