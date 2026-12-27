@@ -27,6 +27,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Run Android tests and build APKs
         working-directory: android
+        env:
+          MESSURGE_PROD_API_URL: ${{ vars.MESSURGE_PROD_API_URL }}
         run: ./gradlew testDebugUnitTest assembleDebug assembleRelease
       - name: Prepare release APK files
         run: |

@@ -438,10 +438,21 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
             }
 
             HorizontalDivider(color = BorderSubtle)
-            Text("Server Endpoint (Dev / Staging)", style = MaterialTheme.typography.titleMedium)
+            Text("Server Endpoint & Connection Status", style = MaterialTheme.typography.titleMedium)
+            when (val cs = state.connectionStatus) {
+                is com.messurge.app.viewmodel.ConnectionStatus.Connected -> StatusChip(cs.summary, EmeraldSuccess)
+                is com.messurge.app.viewmodel.ConnectionStatus.Checking -> Text("Checking backend health...", fontSize = 12.sp, color = TextMuted)
+                is com.messurge.app.viewmodel.ConnectionStatus.Disconnected -> Text("Unreachable: ${cs.reason}", fontSize = 12.sp, color = AmberWarning)
+                is com.messurge.app.viewmodel.ConnectionStatus.Unknown -> Text("Tap Test Connection to verify /api/v1/health", fontSize = 12.sp, color = TextMuted)
+            }
             OutlinedTextField(value = apiUrl, onValueChange = { apiUrl = it }, label = { Text("Backend API URL") }, modifier = Modifier.fillMaxWidth())
-            OutlinedButton(onClick = { vm.saveApiBaseUrl(apiUrl) }) {
-                Text("Update API Base URL")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { vm.saveApiBaseUrl(apiUrl) }, modifier = Modifier.weight(1f)) {
+                    Text("Save & Test")
+                }
+                OutlinedButton(onClick = { vm.checkServerConnection() }, modifier = Modifier.weight(1f)) {
+                    Text("Test Connection")
+                }
             }
         }
     }

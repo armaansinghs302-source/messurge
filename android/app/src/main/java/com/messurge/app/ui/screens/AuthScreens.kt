@@ -26,8 +26,10 @@ import com.messurge.app.ui.components.BannerMessage
 import com.messurge.app.ui.components.GradientButton
 import com.messurge.app.ui.components.MessurgeCard
 import com.messurge.app.ui.components.MessurgeTopBar
+import com.messurge.app.ui.components.StatusChip
 import com.messurge.app.ui.theme.*
 import com.messurge.app.viewmodel.AuthViewModel
+import com.messurge.app.viewmodel.ConnectionStatus
 
 @Composable
 fun SplashScreen(
@@ -171,6 +173,10 @@ fun LoginScreen(
     var showServerDialog by remember { mutableStateOf(false) }
     var serverUrlInput by remember(state.apiBaseUrl) { mutableStateOf(state.apiBaseUrl) }
 
+    LaunchedEffect(Unit) {
+        authViewModel.checkServerConnection()
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -182,7 +188,50 @@ fun LoginScreen(
         Text("Welcome Back", style = MaterialTheme.typography.headlineLarge)
         Spacer(Modifier.height(6.dp))
         Text("Sign in to your MESSURGE account", style = MaterialTheme.typography.bodyMedium)
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(14.dp))
+
+        // Live Server Connection Status Strip
+        MessurgeCard(
+            borderColor = when (state.connectionStatus) {
+                is ConnectionStatus.Connected -> EmeraldSuccess
+                is ConnectionStatus.Disconnected -> AmberWarning
+                else -> BorderSubtle
+            },
+            onClick = { showServerDialog = true }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = when (val cs = state.connectionStatus) {
+                            is ConnectionStatus.Connected -> cs.summary
+                            is ConnectionStatus.Checking -> "Checking backend health..."
+                            is ConnectionStatus.Disconnected -> "Server unreachable"
+                            is ConnectionStatus.Unknown -> "Backend status unknown"
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = when (state.connectionStatus) {
+                            is ConnectionStatus.Connected -> EmeraldSuccess
+                            is ConnectionStatus.Disconnected -> AmberWarning
+                            else -> TextWhite
+                        }
+                    )
+                    Text(state.apiBaseUrl, fontSize = 11.sp, color = TextMuted, maxLines = 1)
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "Configure",
+                    color = ElectricBlue,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+        Spacer(Modifier.height(18.dp))
 
         state.error?.let {
             BannerMessage(it, isError = true)
@@ -216,10 +265,10 @@ fun LoginScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                "Server URL",
+                "Test Connection",
                 color = TextMuted,
                 fontSize = 12.sp,
-                modifier = Modifier.clickable { showServerDialog = true }
+                modifier = Modifier.clickable { authViewModel.checkServerConnection() }
             )
             Text(
                 "Forgot Password?",
@@ -256,36 +305,64 @@ fun LoginScreen(
 
     if (showServerDialog) {
         AlertDialog(
-            onDismissRequest = { showServerDialog = false },
+            onDismissRequest = {
+                authViewModel.clearServerUrlError()
+                showServerDialog = false
+            },
             title = { Text("Backend Server URL") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Point this APK to your MESSURGE backend (e.g. https://your-api.onrender.com/api/v1/ or http://192.168.1.10:4000/api/v1/ for debug builds).",
+                        "Enter your MESSURGE backend URL (release builds require https://, e.g. https://messurge-api.onrender.com/api/v1/).",
                         fontSize = 12.sp,
                         color = TextMuted
                     )
                     OutlinedTextField(
                         value = serverUrlInput,
-                        onValueChange = { serverUrlInput = it },
+                        onValueChange = {
+                            serverUrlInput = it
+                            authViewModel.clearServerUrlError()
+                        },
                         label = { Text("API Base URL") },
+                        isError = state.serverUrlError != null,
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    state.serverUrlError?.let { err ->
+                        Text(err, color = CrimsonError, fontSize = 12.sp)
+                    }
+                    when (val cs = state.connectionStatus) {
+                        is ConnectionStatus.Connected -> StatusChip(cs.summary, EmeraldSuccess)
+                        is ConnectionStatus.Checking -> Text("Checking health...", fontSize = 12.sp, color = TextMuted)
+                        is ConnectionStatus.Disconnected -> Text("Health check failed: ${cs.reason}", fontSize = 12.sp, color = AmberWarning)
+                        is ConnectionStatus.Unknown -> Unit
+                    }
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    if (serverUrlInput.isNotBlank()) {
-                        authViewModel.setApiBaseUrl(serverUrlInput)
+                    authViewModel.setApiBaseUrl(serverUrlInput) {
+                        showServerDialog = false
                     }
-                    showServerDialog = false
                 }) {
-                    Text("Save")
+                    Text("Save & Test")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showServerDialog = false }) { Text("Cancel") }
+                Row {
+                    TextButton(onClick = {
+                        authViewModel.resetApiBaseUrl()
+                        serverUrlInput = state.apiBaseUrl
+                    }) {
+                        Text("Reset")
+                    }
+                    TextButton(onClick = {
+                        authViewModel.clearServerUrlError()
+                        showServerDialog = false
+                    }) {
+                        Text("Cancel")
+                    }
+                }
             }
         )
     }

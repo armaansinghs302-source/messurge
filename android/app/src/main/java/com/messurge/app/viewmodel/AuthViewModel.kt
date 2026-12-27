@@ -12,6 +12,15 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
+import com.messurge.app.data.local.UrlValidationResult
+
+sealed class ConnectionStatus {
+    data object Unknown : ConnectionStatus()
+    data object Checking : ConnectionStatus()
+    data class Connected(val summary: String) : ConnectionStatus()
+    data class Disconnected(val reason: String) : ConnectionStatus()
+}
+
 data class AuthUiState(
     val loading: Boolean = false,
     val error: String? = null,
@@ -22,7 +31,9 @@ data class AuthUiState(
     val devVerificationHint: String? = null,
     val devResetHint: String? = null,
     val onboardingCompleted: Boolean = false,
-    val apiBaseUrl: String = ""
+    val apiBaseUrl: String = "",
+    val serverUrlError: String? = null,
+    val connectionStatus: ConnectionStatus = ConnectionStatus.Unknown
 )
 
 @HiltViewModel
@@ -39,13 +50,60 @@ class AuthViewModel @Inject constructor(
     )
     val uiState: StateFlow<AuthUiState> = _uiState.asStateFlow()
 
-    fun setApiBaseUrl(url: String) {
-        repo.setApiBaseUrl(url.trim())
+    fun setApiBaseUrl(url: String, onSaved: () -> Unit = {}) {
+        when (val res = repo.setApiBaseUrl(url)) {
+            is UrlValidationResult.Valid -> {
+                _uiState.update {
+                    it.copy(
+                        apiBaseUrl = res.normalizedUrl,
+                        serverUrlError = null,
+                        message = "Backend API URL set to ${res.normalizedUrl}"
+                    )
+                }
+                onSaved()
+                checkServerConnection()
+            }
+            is UrlValidationResult.Invalid -> {
+                _uiState.update { it.copy(serverUrlError = res.reason) }
+            }
+        }
+    }
+
+    fun resetApiBaseUrl() {
+        val defaultUrl = repo.resetApiBaseUrl()
         _uiState.update {
             it.copy(
-                apiBaseUrl = repo.getApiBaseUrl(),
-                message = "Backend API URL set to ${repo.getApiBaseUrl()}"
+                apiBaseUrl = defaultUrl,
+                serverUrlError = null,
+                message = "Reset Server URL to build default: $defaultUrl"
             )
+        }
+        checkServerConnection()
+    }
+
+    fun clearServerUrlError() {
+        _uiState.update { it.copy(serverUrlError = null) }
+    }
+
+    fun checkServerConnection() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(connectionStatus = ConnectionStatus.Checking) }
+            when (val res = repo.checkConnection()) {
+                is ApiResult.Success -> {
+                    val dbText = res.data.database?.let { " • DB: $it" } ?: ""
+                    val envText = res.data.environment?.let { " ($it)" } ?: ""
+                    _uiState.update {
+                        it.copy(
+                            connectionStatus = ConnectionStatus.Connected("Connected$envText$dbText")
+                        )
+                    }
+                }
+                is ApiResult.Error -> {
+                    _uiState.update {
+                        it.copy(connectionStatus = ConnectionStatus.Disconnected(res.message))
+                    }
+                }
+            }
         }
     }
 

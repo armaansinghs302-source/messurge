@@ -61,4 +61,30 @@ if (!parsed.success) {
   throw new Error('Environment validation failed');
 }
 
+if (parsed.data.NODE_ENV === 'production') {
+  const {
+    JWT_ACCESS_SECRET,
+    JWT_REFRESH_SECRET,
+    ADMIN_JWT_ACCESS_SECRET,
+    ADMIN_JWT_REFRESH_SECRET,
+    DATABASE_URL,
+  } = parsed.data;
+
+  const uniqueSecrets = new Set([
+    JWT_ACCESS_SECRET,
+    JWT_REFRESH_SECRET,
+    ADMIN_JWT_ACCESS_SECRET,
+    ADMIN_JWT_REFRESH_SECRET,
+  ]);
+  if (uniqueSecrets.size < 4) {
+    throw new Error('Production requires 4 distinct JWT secrets for user and admin isolation');
+  }
+  if (
+    DATABASE_URL.includes('change_me') ||
+    DATABASE_URL.includes('messurge_local_dev_pw_2026')
+  ) {
+    throw new Error('Production DATABASE_URL must not use local template credentials');
+  }
+}
+
 export const env = parsed.data;

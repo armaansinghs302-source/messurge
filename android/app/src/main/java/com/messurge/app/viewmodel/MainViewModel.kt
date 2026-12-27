@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
+import com.messurge.app.data.local.UrlValidationResult
+
 data class MainUiState(
     val loading: Boolean = false,
     val bannerMessage: String? = null,
@@ -49,7 +51,8 @@ data class MainUiState(
     val supportTickets: List<SupportTicketDto> = emptyList(),
     val privacyPolicy: LegalDocDto? = null,
     val termsDoc: LegalDocDto? = null,
-    val apiBaseUrl: String = ""
+    val apiBaseUrl: String = "",
+    val connectionStatus: ConnectionStatus = ConnectionStatus.Unknown
 )
 
 @HiltViewModel
@@ -598,9 +601,35 @@ class MainViewModel @Inject constructor(
     }
 
     fun saveApiBaseUrl(url: String) {
-        repo.setApiBaseUrl(url)
-        _state.update { it.copy(apiBaseUrl = repo.getApiBaseUrl()) }
-        notify("API endpoint updated to ${repo.getApiBaseUrl()}")
+        when (val res = repo.setApiBaseUrl(url)) {
+            is UrlValidationResult.Valid -> {
+                _state.update { it.copy(apiBaseUrl = res.normalizedUrl) }
+                notify("API endpoint updated to ${res.normalizedUrl}")
+                checkServerConnection()
+            }
+            is UrlValidationResult.Invalid -> {
+                notify(res.reason, true)
+            }
+        }
+    }
+
+    fun checkServerConnection() {
+        viewModelScope.launch {
+            _state.update { it.copy(connectionStatus = ConnectionStatus.Checking) }
+            when (val res = repo.checkConnection()) {
+                is ApiResult.Success -> {
+                    val db = res.data.database?.let { " • DB: $it" } ?: ""
+                    _state.update {
+                        it.copy(connectionStatus = ConnectionStatus.Connected("Connected (${res.data.status})$db"))
+                    }
+                }
+                is ApiResult.Error -> {
+                    _state.update {
+                        it.copy(connectionStatus = ConnectionStatus.Disconnected(res.message))
+                    }
+                }
+            }
+        }
     }
 
     fun logout(onLoggedOut: () -> Unit) {

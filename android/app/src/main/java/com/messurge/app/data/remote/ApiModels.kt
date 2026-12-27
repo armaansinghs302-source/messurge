@@ -13,6 +13,15 @@ data class ApiErrorBody(
     val message: String?
 )
 
+data class HealthStatusDto(
+    val status: String,
+    val service: String? = null,
+    val version: String? = null,
+    val environment: String? = null,
+    val database: String? = null,
+    val timestamp: String? = null
+)
+
 // --- Auth & User Models ---
 
 data class RegisterRequest(

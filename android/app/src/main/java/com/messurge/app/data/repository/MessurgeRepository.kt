@@ -12,6 +12,8 @@ import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
+import com.messurge.app.data.local.UrlValidationResult
+
 sealed class ApiResult<out T> {
     data class Success<T>(val data: T) : ApiResult<T>()
     data class Error(val message: String, val code: String? = null) : ApiResult<Nothing>()
@@ -28,7 +30,10 @@ class MessurgeRepository @Inject constructor(
     fun isOnboardingCompleted(): Boolean = tokenStorage.isOnboardingCompleted()
     fun markOnboardingCompleted() = tokenStorage.setOnboardingCompleted(true)
     fun getApiBaseUrl(): String = tokenStorage.getApiBaseUrl()
-    fun setApiBaseUrl(url: String) = tokenStorage.setApiBaseUrl(url)
+    fun setApiBaseUrl(url: String): UrlValidationResult = tokenStorage.setApiBaseUrl(url)
+    fun resetApiBaseUrl(): String = tokenStorage.resetApiBaseUrl()
+
+    suspend fun checkConnection(): ApiResult<HealthStatusDto> = safeCall { api.getHealth() }
 
     private fun <T> unwrap(response: Response<ApiEnvelope<T>>): ApiResult<T> {
         if (response.isSuccessful) {

@@ -202,4 +202,68 @@ class MessurgeRepositoryTest {
 
         server.shutdown()
     }
+
+    @Test
+    fun `server url validator enforces HTTPS in release and normalizes api v1 path`() {
+        val validRoot = com.messurge.app.data.local.ServerUrlValidator.validateAndNormalize(
+            "https://messurge-api.onrender.com",
+            requireHttps = true
+        )
+        assertTrue(validRoot is com.messurge.app.data.local.UrlValidationResult.Valid)
+        assertEquals(
+            "https://messurge-api.onrender.com/api/v1/",
+            (validRoot as com.messurge.app.data.local.UrlValidationResult.Valid).normalizedUrl
+        )
+
+        val cleartextRelease = com.messurge.app.data.local.ServerUrlValidator.validateAndNormalize(
+            "http://messurge-api.onrender.com",
+            requireHttps = true
+        )
+        assertTrue(cleartextRelease is com.messurge.app.data.local.UrlValidationResult.Invalid)
+
+        val invalidUrl = com.messurge.app.data.local.ServerUrlValidator.validateAndNormalize(
+            "not-a-valid-url",
+            requireHttps = false
+        )
+        assertTrue(invalidUrl is com.messurge.app.data.local.UrlValidationResult.Invalid)
+    }
+
+    @Test
+    fun `checkConnection verifies backend health endpoint`() = runTest {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "success": true,
+                  "data": {
+                    "status": "healthy",
+                    "service": "messurge-backend",
+                    "version": "1.0.0",
+                    "environment": "production",
+                    "database": "connected"
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+        server.start()
+
+        val api = Retrofit.Builder()
+            .baseUrl(server.url("/api/v1/"))
+            .addConverterFactory(GsonConverterFactory.create(gson))
+            .build()
+            .create(MessurgeApiService::class.java)
+
+        val repo = MessurgeRepository(api, mockk(relaxed = true), mockk(relaxed = true), gson)
+        val res = repo.checkConnection()
+
+        assertTrue(res is ApiResult.Success)
+        val health = (res as ApiResult.Success).data
+        assertEquals("healthy", health.status)
+        assertEquals("connected", health.database)
+        assertEquals("production", health.environment)
+
+        server.shutdown()
+    }
 }

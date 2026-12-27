@@ -11,6 +11,9 @@ import retrofit2.http.Query
 
 interface MessurgeApiService {
 
+    @GET("health")
+    suspend fun getHealth(): Response<ApiEnvelope<HealthStatusDto>>
+
     // Auth
     @POST("auth/register")
     suspend fun register(@Body body: RegisterRequest): Response<ApiEnvelope<AuthResponseData>>

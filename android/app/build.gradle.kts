@@ -42,14 +42,27 @@ android {
         }
     }
 
+    val configuredReleaseApiUrl = (
+        project.findProperty("RELEASE_API_BASE_URL")?.toString()
+            ?: System.getenv("MESSURGE_PROD_API_URL")
+            ?: "https://api.messurge.example.com/api/v1/"
+        ).trim().let { raw ->
+            val withApiPath = if (raw.trimEnd('/').endsWith("/api/v1")) raw else raw.trimEnd('/') + "/api/v1/"
+            if (withApiPath.endsWith("/")) withApiPath else "$withApiPath/"
+        }
+
+    if (!configuredReleaseApiUrl.startsWith("https://")) {
+        throw GradleException("Release API_BASE_URL must use HTTPS: $configuredReleaseApiUrl")
+    }
+
     buildTypes {
         debug {
-            // Emulator points to host localhost via 10.0.2.2; configurable in Settings / buildConfig
+            // Emulator points to host localhost via 10.0.2.2; configurable pre-login & in Settings
             buildConfigField("String", "API_BASE_URL", "\"http://10.0.2.2:4000/api/v1/\"")
             isMinifyEnabled = false
         }
         release {
-            buildConfigField("String", "API_BASE_URL", "\"https://api.messurge.example.com/api/v1/\"")
+            buildConfigField("String", "API_BASE_URL", "\"$configuredReleaseApiUrl\"")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

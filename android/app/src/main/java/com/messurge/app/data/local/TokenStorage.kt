@@ -6,8 +6,53 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.messurge.app.BuildConfig
 import dagger.hilt.android.qualifiers.ApplicationContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import javax.inject.Inject
 import javax.inject.Singleton
+
+sealed class UrlValidationResult {
+    data class Valid(val normalizedUrl: String) : UrlValidationResult()
+    data class Invalid(val reason: String) : UrlValidationResult()
+}
+
+object ServerUrlValidator {
+    fun validateAndNormalize(rawInput: String, requireHttps: Boolean): UrlValidationResult {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) {
+            return UrlValidationResult.Invalid("Server URL cannot be empty.")
+        }
+        if (trimmed.any { it.isWhitespace() }) {
+            return UrlValidationResult.Invalid("Server URL must not contain spaces.")
+        }
+
+        val parsed = trimmed.toHttpUrlOrNull()
+            ?: return UrlValidationResult.Invalid("Enter a valid URL starting with https:// (or http:// in debug).")
+
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
+            return UrlValidationResult.Invalid("Server URL must not embed credentials.")
+        }
+
+        if (requireHttps && !parsed.isHttps) {
+            return UrlValidationResult.Invalid("Release builds require an HTTPS backend URL (https://...).")
+        }
+
+        val currentPath = parsed.encodedPath.trimEnd('/')
+        val normalizedPath = when {
+            currentPath.isEmpty() -> "/api/v1/"
+            currentPath.endsWith("/api/v1") -> "$currentPath/"
+            else -> "$currentPath/api/v1/"
+        }
+
+        val finalUrl = parsed.newBuilder()
+            .encodedPath(normalizedPath)
+            .query(null)
+            .fragment(null)
+            .build()
+            .toString()
+
+        return UrlValidationResult.Valid(finalUrl)
+    }
+}
 
 @Singleton
 class TokenStorage @Inject constructor(
@@ -52,11 +97,26 @@ class TokenStorage @Inject constructor(
 
     fun isOnboardingCompleted(): Boolean = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
 
-    fun getApiBaseUrl(): String = prefs.getString(KEY_API_BASE_URL, null) ?: BuildConfig.API_BASE_URL
+    fun getApiBaseUrl(): String {
+        val saved = prefs.getString(KEY_API_BASE_URL, null)
+        if (!saved.isNullOrBlank()) {
+            val check = ServerUrlValidator.validateAndNormalize(saved, requireHttps = !BuildConfig.DEBUG)
+            if (check is UrlValidationResult.Valid) return check.normalizedUrl
+        }
+        return BuildConfig.API_BASE_URL
+    }
 
-    fun setApiBaseUrl(url: String) {
-        val clean = if (url.endsWith("/")) url else "$url/"
-        prefs.edit().putString(KEY_API_BASE_URL, clean).apply()
+    fun setApiBaseUrl(url: String): UrlValidationResult {
+        val result = ServerUrlValidator.validateAndNormalize(url, requireHttps = !BuildConfig.DEBUG)
+        if (result is UrlValidationResult.Valid) {
+            prefs.edit().putString(KEY_API_BASE_URL, result.normalizedUrl).apply()
+        }
+        return result
+    }
+
+    fun resetApiBaseUrl(): String {
+        prefs.edit().remove(KEY_API_BASE_URL).apply()
+        return BuildConfig.API_BASE_URL
     }
 
     companion object {

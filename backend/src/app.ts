@@ -54,18 +54,35 @@ export function createApp() {
 
   app.use(generalRateLimiter);
 
-  // Health & Readiness endpoints
-  app.get('/api/v1/health', async (_req, res) => {
+  // Health & Readiness endpoints (root /health for platform probes + /api/v1/health for mobile/web clients)
+  const healthHandler = async (_req: express.Request, res: express.Response) => {
     try {
       await prisma.$queryRaw`SELECT 1`;
       return res.json({
         success: true,
-        data: { status: 'healthy', service: 'messurge-backend', timestamp: new Date().toISOString() },
+        data: {
+          status: 'healthy',
+          service: 'messurge-backend',
+          version: '1.0.0',
+          environment: env.NODE_ENV,
+          database: 'connected',
+          timestamp: new Date().toISOString(),
+        },
       });
     } catch {
-      return res.status(503).json({ success: false, data: { status: 'degraded' } });
+      return res.status(503).json({
+        success: false,
+        data: {
+          status: 'degraded',
+          service: 'messurge-backend',
+          database: 'unreachable',
+          timestamp: new Date().toISOString(),
+        },
+      });
     }
-  });
+  };
+  app.get('/health', healthHandler);
+  app.get('/api/v1/health', healthHandler);
 
   // Swagger / OpenAPI docs
   app.get('/api/v1/openapi.json', (_req, res) => res.json(openApiSpec));

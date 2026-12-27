@@ -44,17 +44,23 @@ object NetworkModule {
         }
         return OkHttpClient.Builder()
             .addInterceptor { chain ->
-                // Allow runtime dev base URL switching cleanly
+                // Allow runtime server URL switching cleanly (scheme, host, port, and path prefix)
                 val original = chain.request()
                 val configuredBase = tokenStorage.getApiBaseUrl().toHttpUrlOrNull()
+                val compiledBase = com.messurge.app.BuildConfig.API_BASE_URL.toHttpUrlOrNull()
                 if (configuredBase != null && (original.url.scheme != configuredBase.scheme ||
                         original.url.host != configuredBase.host ||
-                        original.url.port != configuredBase.port)
+                        original.url.port != configuredBase.port ||
+                        (compiledBase != null && !original.url.encodedPath.startsWith(configuredBase.encodedPath)))
                 ) {
+                    val compiledPrefix = compiledBase?.encodedPath ?: "/api/v1/"
+                    val relativeEndpoint = original.url.encodedPath.removePrefix(compiledPrefix).trimStart('/')
+                    val newPath = configuredBase.encodedPath.trimEnd('/') + "/" + relativeEndpoint
                     val newUrl = original.url.newBuilder()
                         .scheme(configuredBase.scheme)
                         .host(configuredBase.host)
                         .port(configuredBase.port)
+                        .encodedPath(newPath)
                         .build()
                     chain.proceed(original.newBuilder().url(newUrl).build())
                 } else {
