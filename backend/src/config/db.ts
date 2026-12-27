@@ -1,31 +1,48 @@
-import { PrismaClient } from '@prisma/client';
+import fs from 'fs';
 import { PrismaPg } from '@prisma/adapter-pg';
+import { PrismaClient } from '@prisma/client';
 import { env } from './env';
 
-const globalForPrisma = globalThis as unknown as {
-  prisma?: PrismaClient;
-};
+function buildAdapterConfig(rawUrl: string) {
+  const parsed = new URL(rawUrl);
+  const host = parsed.hostname.toLowerCase();
+  const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1';
 
-function createPrismaClient(): PrismaClient {
-  const adapter = new PrismaPg({
-    connectionString: env.DATABASE_URL,
+  // Remove sslmode params so node-postgres does not override our explicit ssl object
+  const requestedSslMode = parsed.searchParams.get('sslmode');
+  parsed.searchParams.delete('sslmode');
+  parsed.searchParams.delete('uselibpqcompat');
+
+  const useSsl = !isLocal || (requestedSslMode !== null && requestedSslMode !== 'disable');
+
+  let ssl: false | { rejectUnauthorized: boolean; ca?: string } = false;
+  if (useSsl) {
+    const caPath = process.env.DATABASE_CA_CERT;
+    if (caPath && fs.existsSync(caPath)) {
+      ssl = {
+        ca: fs.readFileSync(caPath, 'utf8'),
+        rejectUnauthorized: true,
+      };
+    } else {
+      ssl = { rejectUnauthorized: false };
+    }
+  }
+
+  return {
+    connectionString: parsed.toString(),
     max: 5,
-    idleTimeoutMillis: 10_000,
-    connectionTimeoutMillis: 5_000,
-    ssl: env.isProduction ? { rejectUnauthorized: false } : undefined,
-  });
-
-  return new PrismaClient({
-    adapter,
-    log: env.isDevelopment ? ['warn', 'error'] : ['error'],
-  });
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 10_000,
+    ssl,
+  };
 }
 
-export const prisma = globalForPrisma.prisma ?? createPrismaClient();
+const adapter = new PrismaPg(buildAdapterConfig(env.DATABASE_URL));
 
-if (!env.isProduction) {
-  globalForPrisma.prisma = prisma;
-}
+export const prisma = new PrismaClient({
+  adapter,
+  log: env.isDevelopment ? ['warn', 'error'] : ['error'],
+});
 
 export async function checkDatabaseHealth(): Promise<{
   ok: boolean;
@@ -38,8 +55,4 @@ export async function checkDatabaseHealth(): Promise<{
   } catch {
     return { ok: false, latencyMs: Date.now() - start };
   }
-}
-
-export async function disconnectDatabase(): Promise<void> {
-  await prisma.$disconnect();
 }

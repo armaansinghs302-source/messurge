@@ -786,7 +786,7 @@ authRouter.delete(
   asyncHandler(async (req, res) => {
     const result = await prisma.session.updateMany({
       where: {
-        id: req.params.sessionId,
+        id: String(req.params.sessionId),
         userId: req.auth!.userId,
         revokedAt: null,
       },

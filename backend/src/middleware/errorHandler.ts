@@ -59,7 +59,7 @@ export function errorHandler(
   if (
     err instanceof SyntaxError &&
     typeof (err as { status?: unknown }).status === 'number' &&
-    (err as { status: number }).status === 400
+    (err as { status?: unknown }).status === 400
   ) {
     res.status(400).json({
       ok: false,
