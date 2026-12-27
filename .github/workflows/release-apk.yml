@@ -1,0 +1,48 @@
+name: Publish Android APK Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: false
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  publish-apk:
+    name: Build & Publish MESSURGE APK Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run Android tests and build APKs
+        working-directory: android
+        run: ./gradlew testDebugUnitTest assembleDebug assembleRelease
+      - name: Prepare release APK files
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk MESSURGE-debug.apk
+          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk MESSURGE-release.apk
+          elif [ -f android/app/build/outputs/apk/release/app-release-unsigned.apk ]; then
+            cp android/app/build/outputs/apk/release/app-release-unsigned.apk MESSURGE-release-unsigned.apk
+          fi
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          FILES=$(ls MESSURGE-*.apk)
+          gh release create "$TAG" $FILES \
+            --title "MESSURGE $TAG (Android APK)" \
+            --notes "Automated release build for MESSURGE Android application." \
+            --latest || gh release upload "$TAG" $FILES --clobber
