@@ -1,795 +1,802 @@
+import crypto from 'crypto';
+import { Router } from 'express';
 import {
-  NotificationType,
+  NotificationCategory,
   ReferralStatus,
   UserStatus,
-  WalletTransactionType,
+  type Prisma,
 } from '@prisma/client';
-import { Router } from 'express';
-import jwt from 'jsonwebtoken';
 import { z } from 'zod';
-import { env } from '../../config/env.js';
-import { logger } from '../../config/logger.js';
-import { withSystemRls } from '../../config/prisma.js';
+import { prisma } from '../../config/db';
+import { env } from '../../config/env';
+import { extractClientIp, requireAuth } from '../../middleware/auth';
 import {
-  AuthenticatedRequest,
-  requireUserAuth,
-  signUserAccessToken,
-  signUserRefreshToken,
-} from '../../middleware/auth.js';
-import { authRateLimiter } from '../../middleware/rateLimit.js';
-import { validateBody } from '../../middleware/validate.js';
-import { recordAuditLog } from '../../services/auditService.js';
-import { createUserNotification } from '../../services/notificationService.js';
-import { creditWallet } from '../../services/walletService.js';
+  authRateLimiter,
+  verifyTurnstile,
+  writeActionLimiter,
+} from '../../middleware/rateLimit';
+import { getMaxUsersLimit } from '../../utils/audit';
 import {
-  generateRandomToken,
+  generateOpaqueToken,
   generateReferralCode,
-  hashIdentifier,
   hashPassword,
-  hashToken,
+  sha256Hex,
   verifyPassword,
-} from '../../utils/crypto.js';
+} from '../../utils/crypto';
+import { asyncHandler, Errors } from '../../utils/errors';
 import {
-  BadRequestError,
-  ConflictError,
-  ForbiddenError,
-  UnauthorizedError,
-} from '../../utils/errors.js';
+  signAccessToken,
+  signRefreshToken,
+  verifyRefreshToken,
+} from '../../utils/jwt';
+import { createNotification } from '../notifications/notification.service';
 
-const router = Router();
+export const authRouter = Router();
 
 const registerSchema = z.object({
-  email: z.string().email().max(255),
-  username: z
+  email: z.string().trim().email().max(254).transform((v) => v.toLowerCase()),
+  password: z.string().min(8, 'Password must be at least 8 characters').max(128),
+  displayName: z.string().trim().min(2).max(60),
+  referralCode: z
     .string()
-    .min(3)
-    .max(30)
-    .regex(/^[a-zA-Z0-9_]+$/, 'Username may contain only letters, numbers, and underscores'),
-  password: z.string().min(8).max(128),
-  displayName: z.string().min(2).max(60).optional(),
-  referralCode: z.string().max(32).optional(),
-  deviceFingerprint: z.string().max(256).optional(),
-  deviceName: z.string().max(120).optional(),
+    .trim()
+    .toUpperCase()
+    .max(20)
+    .optional()
+    .or(z.literal('')),
 });
 
 const loginSchema = z.object({
-  email: z.string().email(),
-  password: z.string().min(1),
-  deviceFingerprint: z.string().max(256).optional(),
-  deviceName: z.string().max(120).optional(),
-});
-
-const verifyEmailSchema = z.object({
-  token: z.string().min(10).max(256),
-});
-
-const resendVerificationSchema = z.object({
-  email: z.string().email(),
+  email: z.string().trim().email().max(254).transform((v) => v.toLowerCase()),
+  password: z.string().min(1).max(128),
 });
 
 const refreshSchema = z.object({
   refreshToken: z.string().min(20),
 });
 
-const forgotPasswordSchema = z.object({
-  email: z.string().email(),
+const verifyEmailSchema = z.object({
+  token: z.string().min(16).max(256),
+});
+
+const emailOnlySchema = z.object({
+  email: z.string().trim().email().max(254).transform((v) => v.toLowerCase()),
 });
 
 const resetPasswordSchema = z.object({
-  token: z.string().min(10).max(256),
-  newPassword: z.string().min(8).max(128),
+  token: z.string().min(16).max(256),
+  newPassword: z
+    .string()
+    .min(8, 'Password must be at least 8 characters')
+    .max(128),
 });
 
-router.post('/register', authRateLimiter, validateBody(registerSchema), async (req, res, next) => {
-  try {
-    const email = req.body.email.trim().toLowerCase();
-    const username = req.body.username.trim().toLowerCase();
-    const displayName = (req.body.displayName || username).trim();
-    const ipHash = hashIdentifier(req.ip);
-    const deviceHash = hashIdentifier(req.body.deviceFingerprint || req.headers['x-device-id']?.toString());
+const updateMeSchema = z.object({
+  displayName: z.string().trim().min(2).max(60).optional(),
+  fcmToken: z.string().trim().max(512).nullable().optional(),
+});
 
-    const passwordHash = await hashPassword(req.body.password);
-    const rawVerificationToken = generateRandomToken(24);
-    const verificationTokenHash = hashToken(rawVerificationToken);
-    const verificationExpiry = new Date(Date.now() + 24 * 60 * 60 * 1000);
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1).max(128),
+  newPassword: z
+    .string()
+    .min(8, 'Password must be at least 8 characters')
+    .max(128),
+});
 
-    const result = await withSystemRls(async (tx) => {
-      const existing = await tx.user.findFirst({
-        where: { OR: [{ email }, { username }] },
-        select: { id: true, email: true, username: true },
+async function createUniqueReferralCode(
+  tx: Prisma.TransactionClient
+): Promise<string> {
+  for (let i = 0; i < 6; i++) {
+    const code = generateReferralCode();
+    const existing = await tx.user.findUnique({
+      where: { referralCode: code },
+      select: { id: true },
+    });
+    if (!existing) return code;
+  }
+  return `MSRG${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+}
+
+function serializeUser(user: {
+  id: string;
+  email: string;
+  displayName: string;
+  role: string;
+  status: string;
+  emailVerified: boolean;
+  referralCode: string;
+  createdAt: Date;
+}) {
+  return {
+    id: user.id,
+    email: user.email,
+    displayName: user.displayName,
+    role: user.role,
+    status: user.status,
+    emailVerified: user.emailVerified,
+    referralCode: user.referralCode,
+    createdAt: user.createdAt,
+  };
+}
+
+// POST /api/v1/auth/register
+authRouter.post(
+  '/register',
+  authRateLimiter,
+  verifyTurnstile,
+  asyncHandler(async (req, res) => {
+    const body = registerSchema.parse(req.body);
+
+    const [activeUserCount, maxUsers] = await Promise.all([
+      prisma.user.count({ where: { status: { not: UserStatus.DELETED } } }),
+      getMaxUsersLimit(),
+    ]);
+
+    if (activeUserCount >= maxUsers) {
+      throw Errors.capacityReached(
+        'MESSURGE has reached its current registration capacity. Please try again later.'
+      );
+    }
+
+    const existingEmail = await prisma.user.findUnique({
+      where: { email: body.email },
+      select: { id: true },
+    });
+    if (existingEmail) {
+      throw Errors.conflict(
+        'An account with this email already exists',
+        'EMAIL_EXISTS'
+      );
+    }
+
+    let referrerId: string | null = null;
+    if (body.referralCode) {
+      const referrer = await prisma.user.findUnique({
+        where: { referralCode: body.referralCode },
+        select: { id: true, status: true },
       });
-      if (existing) {
-        if (existing.email === email) {
-          throw new ConflictError('An account with this email already exists', 'EMAIL_EXISTS');
-        }
-        throw new ConflictError('This username is already taken', 'USERNAME_EXISTS');
+      if (referrer && referrer.status === UserStatus.ACTIVE) {
+        referrerId = referrer.id;
       }
+    }
 
-      let referrerUserId: string | null = null;
-      let referralSuspiciousReason: string | null = null;
+    const passwordHash = await hashPassword(body.password);
+    const verifyToken = generateOpaqueToken(32);
+    const verifyTokenHash = sha256Hex(verifyToken);
+    const sessionId = crypto.randomUUID();
+    const userAgent =
+      typeof req.headers['user-agent'] === 'string'
+        ? req.headers['user-agent'].slice(0, 250)
+        : null;
+    const ipAddress = extractClientIp(req);
 
-      if (req.body.referralCode) {
-        const cleanCode = req.body.referralCode.trim().toUpperCase();
-        const referrer = await tx.user.findUnique({
-          where: { referralCode: cleanCode },
-          select: { id: true, status: true, registrationDeviceHash: true, registrationIpHash: true },
-        });
-        if (!referrer || referrer.status === UserStatus.DELETED || referrer.status === UserStatus.SUSPENDED) {
-          throw new BadRequestError('Invalid referral code', 'INVALID_REFERRAL_CODE');
-        }
-        if (deviceHash && referrer.registrationDeviceHash && deviceHash === referrer.registrationDeviceHash) {
-          referralSuspiciousReason = 'DUPLICATE_DEVICE_REFERRAL';
-        } else if (ipHash && referrer.registrationIpHash && ipHash === referrer.registrationIpHash) {
-          const recentSameIpReferrals = await tx.referral.count({
-            where: {
-              referrerUserId: referrer.id,
-              ipHash,
-              createdAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
-            },
-          });
-          if (recentSameIpReferrals >= 2) {
-            referralSuspiciousReason = 'IP_BURST_REFERRAL';
-          }
-        }
-        referrerUserId = referrer.id;
-      }
-
-      // Generate unique referral code
-      let userReferralCode = generateReferralCode();
-      while (await tx.user.findUnique({ where: { referralCode: userReferralCode } })) {
-        userReferralCode = generateReferralCode();
-      }
+    const created = await prisma.$transaction(async (tx) => {
+      const referralCode = await createUniqueReferralCode(tx);
 
       const user = await tx.user.create({
         data: {
-          email,
-          username,
+          email: body.email,
           passwordHash,
-          status: UserStatus.PENDING_VERIFICATION,
-          emailVerified: false,
-          emailVerificationTokenHash: verificationTokenHash,
-          emailVerificationExpiresAt: verificationExpiry,
-          referralCode: userReferralCode,
-          referredByUserId: referrerUserId,
-          registrationDeviceHash: deviceHash,
-          registrationIpHash: ipHash,
-          suspiciousFlag: Boolean(referralSuspiciousReason),
-          fraudFlagsCount: referralSuspiciousReason ? 1 : 0,
-          profile: {
-            create: {
-              displayName,
-            },
-          },
-          walletAccount: {
-            create: {
-              availableBalance: 0,
-              pendingBalance: 0,
-              totalEarned: 0,
-              totalSpent: 0,
-            },
-          },
-        },
-        include: {
-          profile: true,
-          walletAccount: true,
+          displayName: body.displayName,
+          referralCode,
+          referredByUserId: referrerId,
+          emailVerifyTokenHash: verifyTokenHash,
+          lastLoginAt: new Date(),
         },
       });
 
-      if (referrerUserId) {
+      await tx.walletAccount.create({
+        data: {
+          userId: user.id,
+          balance: 0,
+          totalEarned: 0,
+          totalSpent: 0,
+        },
+      });
+
+      if (referrerId) {
         await tx.referral.create({
           data: {
-            referrerUserId,
+            referrerUserId: referrerId,
             referredUserId: user.id,
-            referralCodeUsed: req.body.referralCode.trim().toUpperCase(),
-            status: referralSuspiciousReason ? ReferralStatus.FLAGGED : ReferralStatus.PENDING,
-            deviceHash,
-            ipHash,
-            fraudReason: referralSuspiciousReason,
+            status: ReferralStatus.PENDING,
+            qualificationNote: 'Awaiting email verification and account activity',
           },
         });
       }
 
-      const sessionExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-      const session = await tx.userSession.create({
+      const refresh = signRefreshToken({ userId: user.id, sessionId });
+      await tx.session.create({
         data: {
+          id: sessionId,
           userId: user.id,
-          familyId: generateRandomToken(16),
-          refreshTokenHash: 'pending',
-          deviceName: req.body.deviceName || null,
-          deviceHash,
-          ipHash,
-          userAgent: req.headers['user-agent']?.slice(0, 255) || null,
-          expiresAt: sessionExpiresAt,
+          refreshTokenHash: sha256Hex(refresh.token),
+          userAgent,
+          ipAddress,
+          expiresAt: refresh.expiresAt,
         },
       });
 
-      const accessToken = signUserAccessToken(user.id, session.id);
-      const refreshToken = signUserRefreshToken(user.id, session.id, session.familyId);
-
-      await tx.userSession.update({
-        where: { id: session.id },
-        data: { refreshTokenHash: hashToken(refreshToken) },
-      });
-
-      await createUserNotification(
+      await createNotification(
         {
           userId: user.id,
-          type: NotificationType.REGISTRATION_SUCCESS,
+          category: NotificationCategory.AUTH,
           title: 'Welcome to MESSURGE',
-          body: 'Verify your email address to unlock your welcome bonus and full discovery features.',
-          data: { action: 'VERIFY_EMAIL' },
+          body: 'Verify your email and link up to 3 Instagram profiles to get started.',
+          sendPush: false,
         },
-        tx,
+        tx
       );
 
-      await recordAuditLog(
-        {
-          actorType: 'USER',
-          actorId: user.id,
-          action: 'USER_REGISTERED',
-          resourceType: 'User',
-          resourceId: user.id,
-          newState: { username: user.username, referred: Boolean(referrerUserId) },
-          ipHash,
-        },
-        tx,
-      );
+      const accessToken = signAccessToken({
+        userId: user.id,
+        role: user.role,
+        sessionId,
+      });
 
-      return { user, accessToken, refreshToken };
+      return { user, accessToken, refreshToken: refresh.token };
     });
 
-    if (env.NODE_ENV !== 'production') {
-      logger.info({ userId: result.user.id }, `Dev email verification token: ${rawVerificationToken}`);
-    }
-
-    return res.status(201).json({
-      success: true,
+    res.status(201).json({
+      ok: true,
       data: {
-        user: {
-          id: result.user.id,
-          email: result.user.email,
-          username: result.user.username,
-          displayName: result.user.profile?.displayName,
-          status: result.user.status,
-          emailVerified: result.user.emailVerified,
-          referralCode: result.user.referralCode,
-          createdAt: result.user.createdAt,
-        },
+        user: serializeUser(created.user),
         tokens: {
-          accessToken: result.accessToken,
-          refreshToken: result.refreshToken,
+          accessToken: created.accessToken,
+          refreshToken: created.refreshToken,
         },
-        ...(env.NODE_ENV === 'test' || env.NODE_ENV === 'development'
-          ? { devVerificationToken: rawVerificationToken }
-          : {}),
+        ...(env.isDevelopment ? { devEmailVerifyToken: verifyToken } : {}),
       },
     });
-  } catch (err) {
-    return next(err);
-  }
-});
-
-router.post('/verify-email', authRateLimiter, validateBody(verifyEmailSchema), async (req, res, next) => {
-  try {
-    const tokenHash = hashToken(req.body.token.trim());
-    const now = new Date();
-
-    const verifiedUser = await withSystemRls(async (tx) => {
-      const user = await tx.user.findFirst({
-        where: {
-          emailVerificationTokenHash: tokenHash,
-          deletedAt: null,
-        },
-      });
-
-      if (!user) {
-        throw new BadRequestError('Invalid verification token', 'INVALID_VERIFICATION_TOKEN');
-      }
-      if (user.emailVerified) {
-        return { user, alreadyVerified: true };
-      }
-      if (user.emailVerificationExpiresAt && user.emailVerificationExpiresAt < now) {
-        throw new BadRequestError('Verification token has expired', 'EXPIRED_VERIFICATION_TOKEN');
-      }
-
-      const updated = await tx.user.update({
-        where: { id: user.id },
-        data: {
-          emailVerified: true,
-          status: user.status === UserStatus.PENDING_VERIFICATION ? UserStatus.ACTIVE : user.status,
-          emailVerificationTokenHash: null,
-          emailVerificationExpiresAt: null,
-        },
-      });
-
-      // Grant onboarding bonus if rule is active
-      const onboardingRule = await tx.rewardRule.findUnique({ where: { key: 'ONBOARDING_COMPLETE' } });
-      if (onboardingRule && onboardingRule.isActive && onboardingRule.pointsAmount > 0) {
-        const idemKey = `onboarding:${user.id}`;
-        const existingEvent = await tx.rewardEvent.findUnique({ where: { idempotencyKey: idemKey } });
-        if (!existingEvent) {
-          const rewardEvent = await tx.rewardEvent.create({
-            data: {
-              userId: user.id,
-              ruleId: onboardingRule.id,
-              pointsAwarded: onboardingRule.pointsAmount,
-              idempotencyKey: idemKey,
-              verificationMetadata: { reason: 'EMAIL_VERIFIED' },
-              expiresAt: onboardingRule.expirationDays
-                ? new Date(Date.now() + onboardingRule.expirationDays * 86400000)
-                : null,
-            },
-          });
-
-          await creditWallet(tx, {
-            userId: user.id,
-            amount: onboardingRule.pointsAmount,
-            transactionType: WalletTransactionType.ONBOARDING_BONUS,
-            source: 'ONBOARDING_VERIFICATION',
-            idempotencyKey: idemKey,
-            rewardEventId: rewardEvent.id,
-            auditInfo: { ruleKey: onboardingRule.key },
-            expiresAt: rewardEvent.expiresAt,
-          });
-        }
-      }
-
-      // Process pending referral reward cleanly once referred user verifies email
-      const pendingReferral = await tx.referral.findUnique({
-        where: { referredUserId: user.id },
-      });
-      if (pendingReferral && pendingReferral.status === ReferralStatus.PENDING) {
-        const refRule = await tx.rewardRule.findUnique({ where: { key: 'REFERRAL_VERIFIED_USER' } });
-        if (refRule && refRule.isActive && refRule.pointsAmount > 0) {
-          const startOfDay = new Date();
-          startOfDay.setUTCHours(0, 0, 0, 0);
-          const dailyAgg = await tx.rewardEvent.aggregate({
-            where: {
-              userId: pendingReferral.referrerUserId,
-              ruleId: refRule.id,
-              status: 'GRANTED',
-              createdAt: { gte: startOfDay },
-            },
-            _sum: { pointsAwarded: true },
-          });
-          const earnedToday = dailyAgg._sum.pointsAwarded ?? 0;
-
-          if (earnedToday + refRule.pointsAmount <= refRule.dailyCap) {
-            const refIdemKey = `referral:${pendingReferral.id}`;
-            const refRewardEvent = await tx.rewardEvent.create({
-              data: {
-                userId: pendingReferral.referrerUserId,
-                ruleId: refRule.id,
-                pointsAwarded: refRule.pointsAmount,
-                idempotencyKey: refIdemKey,
-                verificationMetadata: { referredUserId: user.id, referralId: pendingReferral.id },
-              },
-            });
-
-            await creditWallet(tx, {
-              userId: pendingReferral.referrerUserId,
-              amount: refRule.pointsAmount,
-              transactionType: WalletTransactionType.REFERRAL_BONUS,
-              source: 'REFERRAL_VERIFIED',
-              idempotencyKey: refIdemKey,
-              rewardEventId: refRewardEvent.id,
-              referralId: pendingReferral.id,
-              auditInfo: { referredUserId: user.id },
-            });
-
-            await tx.referral.update({
-              where: { id: pendingReferral.id },
-              data: {
-                status: ReferralStatus.REWARDED,
-                rewardPoints: refRule.pointsAmount,
-                rewardedAt: new Date(),
-              },
-            });
-
-            await createUserNotification(
-              {
-                userId: pendingReferral.referrerUserId,
-                type: NotificationType.REFERRAL_REWARD,
-                title: 'Referral Reward Credited',
-                body: `You earned ${refRule.pointsAmount} points after your invited friend verified their account.`,
-                data: { referralId: pendingReferral.id, points: refRule.pointsAmount },
-              },
-              tx,
-            );
-          } else {
-            await tx.referral.update({
-              where: { id: pendingReferral.id },
-              data: { status: ReferralStatus.VERIFIED },
-            });
-          }
-        }
-      }
-
-      await createUserNotification(
-        {
-          userId: user.id,
-          type: NotificationType.EMAIL_VERIFICATION,
-          title: 'Email Verified',
-          body: 'Your email address has been verified successfully.',
-        },
-        tx,
-      );
-
-      return { user: updated, alreadyVerified: false };
-    });
-
-    return res.json({
-      success: true,
-      data: {
-        emailVerified: verifiedUser.user.emailVerified,
-        status: verifiedUser.user.status,
-        alreadyVerified: verifiedUser.alreadyVerified,
-      },
-    });
-  } catch (err) {
-    return next(err);
-  }
-});
-
-router.post(
-  '/resend-verification',
-  authRateLimiter,
-  validateBody(resendVerificationSchema),
-  async (req, res, next) => {
-    try {
-      const email = req.body.email.trim().toLowerCase();
-      const rawToken = generateRandomToken(24);
-
-      const user = await withSystemRls(async (tx) => {
-        const found = await tx.user.findUnique({ where: { email } });
-        if (!found || found.deletedAt || found.emailVerified) return null;
-        return tx.user.update({
-          where: { id: found.id },
-          data: {
-            emailVerificationTokenHash: hashToken(rawToken),
-            emailVerificationExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-          },
-        });
-      });
-
-      if (user && env.NODE_ENV !== 'production') {
-        logger.info({ userId: user.id }, `Dev resent email verification token: ${rawToken}`);
-      }
-
-      return res.json({
-        success: true,
-        data: {
-          message: 'If the account exists and is unverified, a verification message has been dispatched.',
-          ...(user && (env.NODE_ENV === 'test' || env.NODE_ENV === 'development')
-            ? { devVerificationToken: rawToken }
-            : {}),
-        },
-      });
-    } catch (err) {
-      return next(err);
-    }
-  },
+  })
 );
 
-router.post('/login', authRateLimiter, validateBody(loginSchema), async (req, res, next) => {
-  try {
-    const email = req.body.email.trim().toLowerCase();
-    const ipHash = hashIdentifier(req.ip);
-    const deviceHash = hashIdentifier(req.body.deviceFingerprint || req.headers['x-device-id']?.toString());
+// POST /api/v1/auth/verify-email
+authRouter.post(
+  '/verify-email',
+  authRateLimiter,
+  asyncHandler(async (req, res) => {
+    const { token } = verifyEmailSchema.parse(req.body);
+    const tokenHash = sha256Hex(token);
 
-    const result = await withSystemRls(async (tx) => {
-      const user = await tx.user.findUnique({
-        where: { email },
-        include: { profile: true, walletAccount: true },
-      });
-
-      if (!user || user.deletedAt) {
-        throw new UnauthorizedError('Invalid email or password', 'INVALID_CREDENTIALS');
-      }
-      if (user.status === UserStatus.SUSPENDED) {
-        throw new ForbiddenError('Your account has been suspended. Please contact support.', 'ACCOUNT_SUSPENDED');
-      }
-
-      const valid = await verifyPassword(user.passwordHash, req.body.password);
-      if (!valid) {
-        throw new UnauthorizedError('Invalid email or password', 'INVALID_CREDENTIALS');
-      }
-
-      const session = await tx.userSession.create({
-        data: {
-          userId: user.id,
-          familyId: generateRandomToken(16),
-          refreshTokenHash: 'pending',
-          deviceName: req.body.deviceName || null,
-          deviceHash,
-          ipHash,
-          userAgent: req.headers['user-agent']?.slice(0, 255) || null,
-          expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-        },
-      });
-
-      const accessToken = signUserAccessToken(user.id, session.id);
-      const refreshToken = signUserRefreshToken(user.id, session.id, session.familyId);
-
-      await tx.userSession.update({
-        where: { id: session.id },
-        data: { refreshTokenHash: hashToken(refreshToken) },
-      });
-
-      await recordAuditLog(
-        {
-          actorType: 'USER',
-          actorId: user.id,
-          action: 'USER_LOGIN',
-          resourceType: 'UserSession',
-          resourceId: session.id,
-          ipHash,
-        },
-        tx,
-      );
-
-      return { user, accessToken, refreshToken };
+    const user = await prisma.user.findFirst({
+      where: {
+        emailVerifyTokenHash: tokenHash,
+        status: UserStatus.ACTIVE,
+      },
+      select: { id: true, emailVerified: true },
     });
 
-    return res.json({
-      success: true,
+    if (!user) {
+      throw Errors.badRequest(
+        'Invalid or expired verification token',
+        'INVALID_VERIFY_TOKEN'
+      );
+    }
+
+    await prisma.user.update({
+      where: { id: user.id },
       data: {
-        user: {
-          id: result.user.id,
-          email: result.user.email,
-          username: result.user.username,
-          displayName: result.user.profile?.displayName,
-          avatarUrl: result.user.profile?.avatarUrl,
-          status: result.user.status,
-          emailVerified: result.user.emailVerified,
-          referralCode: result.user.referralCode,
-          createdAt: result.user.createdAt,
+        emailVerified: true,
+        emailVerifyTokenHash: null,
+      },
+    });
+
+    res.json({
+      ok: true,
+      data: { verified: true },
+    });
+  })
+);
+
+// POST /api/v1/auth/verify-email/resend
+authRouter.post(
+  '/verify-email/resend',
+  authRateLimiter,
+  asyncHandler(async (req, res) => {
+    const { email } = emailOnlySchema.parse(req.body);
+
+    const user = await prisma.user.findUnique({
+      where: { email },
+      select: { id: true, emailVerified: true, status: true },
+    });
+
+    let devToken: string | undefined;
+    if (user && !user.emailVerified && user.status === UserStatus.ACTIVE) {
+      const token = generateOpaqueToken(32);
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { emailVerifyTokenHash: sha256Hex(token) },
+      });
+      if (env.isDevelopment) devToken = token;
+    }
+
+    // Generic response prevents account enumeration
+    res.json({
+      ok: true,
+      data: {
+        message:
+          'If an unverified account matches this email, verification instructions have been prepared.',
+        ...(devToken ? { devEmailVerifyToken: devToken } : {}),
+      },
+    });
+  })
+);
+
+// POST /api/v1/auth/login
+authRouter.post(
+  '/login',
+  authRateLimiter,
+  verifyTurnstile,
+  asyncHandler(async (req, res) => {
+    const body = loginSchema.parse(req.body);
+
+    const user = await prisma.user.findUnique({
+      where: { email: body.email },
+    });
+
+    if (!user) {
+      throw Errors.unauthorized(
+        'Invalid email or password',
+        'INVALID_CREDENTIALS'
+      );
+    }
+
+    if (user.status !== UserStatus.ACTIVE) {
+      throw Errors.forbidden(
+        'This account is suspended or inactive',
+        'ACCOUNT_INACTIVE'
+      );
+    }
+
+    const validPassword = await verifyPassword(body.password, user.passwordHash);
+    if (!validPassword) {
+      throw Errors.unauthorized(
+        'Invalid email or password',
+        'INVALID_CREDENTIALS'
+      );
+    }
+
+    const sessionId = crypto.randomUUID();
+    const refresh = signRefreshToken({ userId: user.id, sessionId });
+    const accessToken = signAccessToken({
+      userId: user.id,
+      role: user.role,
+      sessionId,
+    });
+
+    const userAgent =
+      typeof req.headers['user-agent'] === 'string'
+        ? req.headers['user-agent'].slice(0, 250)
+        : null;
+    const ipAddress = extractClientIp(req);
+
+    await prisma.$transaction([
+      prisma.session.create({
+        data: {
+          id: sessionId,
+          userId: user.id,
+          refreshTokenHash: sha256Hex(refresh.token),
+          userAgent,
+          ipAddress,
+          expiresAt: refresh.expiresAt,
         },
-        wallet: {
-          availableBalance: result.user.walletAccount?.availableBalance ?? 0,
-        },
+      }),
+      prisma.user.update({
+        where: { id: user.id },
+        data: { lastLoginAt: new Date() },
+      }),
+    ]);
+
+    res.json({
+      ok: true,
+      data: {
+        user: serializeUser(user),
         tokens: {
-          accessToken: result.accessToken,
-          refreshToken: result.refreshToken,
+          accessToken,
+          refreshToken: refresh.token,
         },
       },
     });
-  } catch (err) {
-    return next(err);
-  }
-});
+  })
+);
 
-router.post('/refresh', authRateLimiter, validateBody(refreshSchema), async (req, res, next) => {
-  try {
-    const rawRefresh = req.body.refreshToken;
-    let decoded: { sub: string; sid: string; fid: string; typ: string };
-    try {
-      decoded = jwt.verify(rawRefresh, env.JWT_REFRESH_SECRET, {
-        audience: 'messurge-user-refresh',
-        issuer: 'messurge-api',
-      }) as { sub: string; sid: string; fid: string; typ: string };
-    } catch {
-      throw new UnauthorizedError('Invalid or expired refresh token', 'INVALID_REFRESH_TOKEN');
-    }
+// POST /api/v1/auth/refresh
+authRouter.post(
+  '/refresh',
+  authRateLimiter,
+  asyncHandler(async (req, res) => {
+    const { refreshToken } = refreshSchema.parse(req.body);
+    const payload = verifyRefreshToken(refreshToken);
+    const incomingHash = sha256Hex(refreshToken);
 
-    if (decoded.typ !== 'user_refresh') {
-      throw new UnauthorizedError('Invalid refresh token type');
-    }
-
-    const rotated = await withSystemRls(async (tx) => {
-      const session = await tx.userSession.findUnique({
-        where: { id: decoded.sid },
-        include: { user: true },
-      });
-
-      if (!session || session.userId !== decoded.sub) {
-        throw new UnauthorizedError('Session not found');
-      }
-
-      // Reuse detection: if session was already revoked or hash doesn't match, revoke entire token family!
-      const incomingHash = hashToken(rawRefresh);
-      if (session.isRevoked || session.refreshTokenHash !== incomingHash) {
-        await tx.userSession.updateMany({
-          where: { userId: session.userId, familyId: session.familyId },
-          data: { isRevoked: true, revokedReason: 'REFRESH_TOKEN_REUSE_DETECTED' },
-        });
-        await createUserNotification(
-          {
-            userId: session.userId,
-            type: NotificationType.SECURITY_ALERT,
-            title: 'Security Alert: Session Revoked',
-            body: 'We detected an unexpected token refresh attempt and signed out that session for your protection.',
-          },
-          tx,
-        );
-        return { reuseDetected: true as const };
-      }
-
-      if (session.expiresAt < new Date()) {
-        throw new UnauthorizedError('Refresh token expired');
-      }
-      if (session.user.status === UserStatus.SUSPENDED || session.user.deletedAt) {
-        throw new ForbiddenError('Account suspended or deleted');
-      }
-
-      // Rotate: revoke old session and issue child session in same family
-      await tx.userSession.update({
-        where: { id: session.id },
-        data: { isRevoked: true, revokedReason: 'ROTATED' },
-      });
-
-      const newSession = await tx.userSession.create({
-        data: {
-          userId: session.userId,
-          familyId: session.familyId,
-          refreshTokenHash: 'pending',
-          deviceName: session.deviceName,
-          deviceHash: session.deviceHash,
-          ipHash: hashIdentifier(req.ip),
-          userAgent: req.headers['user-agent']?.slice(0, 255) || session.userAgent,
-          expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+    const session = await prisma.session.findUnique({
+      where: { id: payload.sid },
+      include: {
+        user: {
+          select: { id: true, role: true, status: true },
         },
-      });
-
-      const accessToken = signUserAccessToken(session.userId, newSession.id);
-      const refreshToken = signUserRefreshToken(session.userId, newSession.id, newSession.familyId);
-
-      await tx.userSession.update({
-        where: { id: newSession.id },
-        data: { refreshTokenHash: hashToken(refreshToken) },
-      });
-
-      return { reuseDetected: false as const, accessToken, refreshToken };
+      },
     });
 
-    if (rotated.reuseDetected) {
-      throw new UnauthorizedError('Refresh token was already used or revoked', 'TOKEN_REUSE_DETECTED');
+    if (!session || session.userId !== payload.sub) {
+      throw Errors.unauthorized('Invalid refresh session', 'SESSION_INVALID');
     }
 
-    return res.json({
-      success: true,
-      data: { tokens: { accessToken: rotated.accessToken, refreshToken: rotated.refreshToken } },
+    // Reuse detection: if a revoked or replaced token is presented, revoke all user sessions
+    if (
+      session.revokedAt !== null ||
+      session.refreshTokenHash !== incomingHash
+    ) {
+      await prisma.session.updateMany({
+        where: { userId: session.userId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      throw Errors.unauthorized(
+        'Refresh token reuse detected. Please sign in again.',
+        'SESSION_COMPROMISED'
+      );
+    }
+
+    if (session.expiresAt <= new Date()) {
+      throw Errors.unauthorized('Session expired. Please sign in again.', 'SESSION_EXPIRED');
+    }
+
+    if (session.user.status !== UserStatus.ACTIVE) {
+      throw Errors.forbidden('Account is suspended or inactive', 'ACCOUNT_INACTIVE');
+    }
+
+    const rotated = signRefreshToken({
+      userId: session.userId,
+      sessionId: session.id,
     });
-  } catch (err) {
-    return next(err);
-  }
-});
+    const accessToken = signAccessToken({
+      userId: session.userId,
+      role: session.user.role,
+      sessionId: session.id,
+    });
 
-router.post('/forgot-password', authRateLimiter, validateBody(forgotPasswordSchema), async (req, res, next) => {
-  try {
-    const email = req.body.email.trim().toLowerCase();
-    const rawResetToken = generateRandomToken(24);
+    await prisma.session.update({
+      where: { id: session.id },
+      data: {
+        refreshTokenHash: sha256Hex(rotated.token),
+        expiresAt: rotated.expiresAt,
+        ipAddress: extractClientIp(req),
+      },
+    });
 
-    const updated = await withSystemRls(async (tx) => {
-      const user = await tx.user.findUnique({ where: { email } });
-      if (!user || user.deletedAt) return null;
-      return tx.user.update({
+    res.json({
+      ok: true,
+      data: {
+        tokens: {
+          accessToken,
+          refreshToken: rotated.token,
+        },
+      },
+    });
+  })
+);
+
+// POST /api/v1/auth/logout
+authRouter.post(
+  '/logout',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    await prisma.session.updateMany({
+      where: {
+        id: req.auth!.sessionId,
+        userId: req.auth!.userId,
+        revokedAt: null,
+      },
+      data: { revokedAt: new Date() },
+    });
+
+    res.json({ ok: true, data: { loggedOut: true } });
+  })
+);
+
+// POST /api/v1/auth/logout-all
+authRouter.post(
+  '/logout-all',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const result = await prisma.session.updateMany({
+      where: { userId: req.auth!.userId, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+
+    res.json({
+      ok: true,
+      data: { revokedSessions: result.count },
+    });
+  })
+);
+
+// POST /api/v1/auth/forgot-password
+authRouter.post(
+  '/forgot-password',
+  authRateLimiter,
+  asyncHandler(async (req, res) => {
+    const { email } = emailOnlySchema.parse(req.body);
+
+    const user = await prisma.user.findUnique({
+      where: { email },
+      select: { id: true, status: true },
+    });
+
+    let devToken: string | undefined;
+    if (user && user.status === UserStatus.ACTIVE) {
+      const token = generateOpaqueToken(32);
+      const expiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
+      await prisma.user.update({
         where: { id: user.id },
         data: {
-          passwordResetTokenHash: hashToken(rawResetToken),
-          passwordResetExpiresAt: new Date(Date.now() + 60 * 60 * 1000),
+          passwordResetTokenHash: sha256Hex(token),
+          passwordResetExpiresAt: expiresAt,
         },
       });
-    });
-
-    if (updated && env.NODE_ENV !== 'production') {
-      logger.info({ userId: updated.id }, `Dev password reset token: ${rawResetToken}`);
+      if (env.isDevelopment) devToken = token;
     }
 
-    return res.json({
-      success: true,
+    res.json({
+      ok: true,
       data: {
-        message: 'If an account with that email exists, password reset instructions have been issued.',
-        ...(updated && (env.NODE_ENV === 'test' || env.NODE_ENV === 'development')
-          ? { devResetToken: rawResetToken }
-          : {}),
+        message:
+          'If an account matches this email, password recovery instructions have been prepared.',
+        ...(devToken ? { devPasswordResetToken: devToken } : {}),
       },
     });
-  } catch (err) {
-    return next(err);
-  }
-});
+  })
+);
 
-router.post('/reset-password', authRateLimiter, validateBody(resetPasswordSchema), async (req, res, next) => {
-  try {
-    const tokenHash = hashToken(req.body.token.trim());
-    const newHash = await hashPassword(req.body.newPassword);
+// POST /api/v1/auth/reset-password
+authRouter.post(
+  '/reset-password',
+  authRateLimiter,
+  asyncHandler(async (req, res) => {
+    const { token, newPassword } = resetPasswordSchema.parse(req.body);
+    const tokenHash = sha256Hex(token);
 
-    await withSystemRls(async (tx) => {
-      const user = await tx.user.findFirst({
-        where: {
-          passwordResetTokenHash: tokenHash,
-          deletedAt: null,
-        },
-      });
-      if (!user || !user.passwordResetExpiresAt || user.passwordResetExpiresAt < new Date()) {
-        throw new BadRequestError('Invalid or expired password reset token', 'INVALID_RESET_TOKEN');
-      }
+    const user = await prisma.user.findFirst({
+      where: {
+        passwordResetTokenHash: tokenHash,
+        passwordResetExpiresAt: { gt: new Date() },
+        status: UserStatus.ACTIVE,
+      },
+      select: { id: true },
+    });
 
+    if (!user) {
+      throw Errors.badRequest(
+        'Invalid or expired password reset token',
+        'INVALID_RESET_TOKEN'
+      );
+    }
+
+    const passwordHash = await hashPassword(newPassword);
+
+    await prisma.$transaction(async (tx) => {
       await tx.user.update({
         where: { id: user.id },
         data: {
-          passwordHash: newHash,
+          passwordHash,
           passwordResetTokenHash: null,
           passwordResetExpiresAt: null,
         },
       });
 
-      // Revoke all existing sessions on password reset
-      await tx.userSession.updateMany({
-        where: { userId: user.id, isRevoked: false },
-        data: { isRevoked: true, revokedReason: 'PASSWORD_RESET' },
+      await tx.session.updateMany({
+        where: { userId: user.id, revokedAt: null },
+        data: { revokedAt: new Date() },
       });
 
-      await createUserNotification(
+      await createNotification(
         {
           userId: user.id,
-          type: NotificationType.SECURITY_ALERT,
-          title: 'Password Changed',
-          body: 'Your MESSURGE password was reset and all previous sessions were signed out.',
+          category: NotificationCategory.SECURITY,
+          title: 'Password reset completed',
+          body: 'Your password was reset and all previous sessions were signed out.',
         },
-        tx,
+        tx
       );
     });
 
-    return res.json({ success: true, data: { message: 'Password updated successfully.' } });
-  } catch (err) {
-    return next(err);
-  }
-});
+    res.json({ ok: true, data: { reset: true } });
+  })
+);
 
-router.post('/logout', requireUserAuth, async (req: AuthenticatedRequest, res, next) => {
-  try {
-    await withSystemRls(async (tx) => {
-      await tx.userSession.update({
-        where: { id: req.authUser!.sessionId },
-        data: { isRevoked: true, revokedReason: 'USER_LOGOUT' },
-      });
-    });
-    return res.json({ success: true, data: { message: 'Logged out successfully.' } });
-  } catch (err) {
-    return next(err);
-  }
-});
+// GET /api/v1/auth/me
+authRouter.get(
+  '/me',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const userId = req.auth!.userId;
 
-router.post('/logout-all', requireUserAuth, async (req: AuthenticatedRequest, res, next) => {
-  try {
-    await withSystemRls(async (tx) => {
-      await tx.userSession.updateMany({
-        where: { userId: req.authUser!.userId, isRevoked: false },
-        data: { isRevoked: true, revokedReason: 'USER_LOGOUT_ALL' },
-      });
-    });
-    return res.json({ success: true, data: { message: 'All sessions signed out.' } });
-  } catch (err) {
-    return next(err);
-  }
-});
-
-router.get('/sessions', requireUserAuth, async (req: AuthenticatedRequest, res, next) => {
-  try {
-    const sessions = await withSystemRls((tx) =>
-      tx.userSession.findMany({
-        where: { userId: req.authUser!.userId, isRevoked: false, expiresAt: { gt: new Date() } },
+    const [user, wallet, linkedCount, unreadNotifications] = await Promise.all([
+      prisma.user.findUnique({
+        where: { id: userId },
         select: {
           id: true,
-          deviceName: true,
-          userAgent: true,
-          lastUsedAt: true,
+          email: true,
+          displayName: true,
+          role: true,
+          status: true,
+          emailVerified: true,
+          referralCode: true,
+          lastLoginAt: true,
           createdAt: true,
-          expiresAt: true,
         },
-        orderBy: { lastUsedAt: 'desc' },
       }),
-    );
+      prisma.walletAccount.findUnique({
+        where: { userId },
+        select: { balance: true, totalEarned: true, totalSpent: true },
+      }),
+      prisma.instagramAccount.count({
+        where: { userId, status: 'ACTIVE' },
+      }),
+      prisma.notification.count({
+        where: { userId, isRead: false },
+      }),
+    ]);
 
-    return res.json({
-      success: true,
-      data: sessions.map((s) => ({ ...s, isCurrent: s.id === req.authUser!.sessionId })),
+    if (!user) {
+      throw Errors.notFound('Account not found', 'USER_NOT_FOUND');
+    }
+
+    res.json({
+      ok: true,
+      data: {
+        user,
+        wallet: wallet ?? { balance: 0, totalEarned: 0, totalSpent: 0 },
+        linkedInstagramCount: linkedCount,
+        unreadNotifications,
+      },
     });
-  } catch (err) {
-    return next(err);
-  }
-});
+  })
+);
 
-export const authRouter = router;
+// PATCH /api/v1/auth/me
+authRouter.patch(
+  '/me',
+  requireAuth,
+  writeActionLimiter,
+  asyncHandler(async (req, res) => {
+    const body = updateMeSchema.parse(req.body);
+
+    const updated = await prisma.user.update({
+      where: { id: req.auth!.userId },
+      data: {
+        ...(body.displayName !== undefined
+          ? { displayName: body.displayName }
+          : {}),
+        ...(body.fcmToken !== undefined ? { fcmToken: body.fcmToken } : {}),
+      },
+      select: {
+        id: true,
+        email: true,
+        displayName: true,
+        role: true,
+        status: true,
+        emailVerified: true,
+        referralCode: true,
+        createdAt: true,
+      },
+    });
+
+    res.json({ ok: true, data: { user: updated } });
+  })
+);
+
+// POST /api/v1/auth/change-password
+authRouter.post(
+  '/change-password',
+  requireAuth,
+  writeActionLimiter,
+  asyncHandler(async (req, res) => {
+    const body = changePasswordSchema.parse(req.body);
+    const userId = req.auth!.userId;
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, passwordHash: true },
+    });
+    if (!user) {
+      throw Errors.notFound('Account not found', 'USER_NOT_FOUND');
+    }
+
+    const matches = await verifyPassword(body.currentPassword, user.passwordHash);
+    if (!matches) {
+      throw Errors.unauthorized(
+        'Current password is incorrect',
+        'INVALID_PASSWORD'
+      );
+    }
+
+    const newHash = await hashPassword(body.newPassword);
+
+    await prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id: userId },
+        data: { passwordHash: newHash },
+      });
+
+      // Revoke all other sessions while keeping current session active
+      await tx.session.updateMany({
+        where: {
+          userId,
+          id: { not: req.auth!.sessionId },
+          revokedAt: null,
+        },
+        data: { revokedAt: new Date() },
+      });
+
+      await createNotification(
+        {
+          userId,
+          category: NotificationCategory.SECURITY,
+          title: 'Password changed',
+          body: 'Your account password was updated and other sessions were signed out.',
+        },
+        tx
+      );
+    });
+
+    res.json({ ok: true, data: { changed: true } });
+  })
+);
+
+// GET /api/v1/auth/sessions
+authRouter.get(
+  '/sessions',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const sessions = await prisma.session.findMany({
+      where: {
+        userId: req.auth!.userId,
+        revokedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        userAgent: true,
+        ipAddress: true,
+        createdAt: true,
+        expiresAt: true,
+      },
+    });
+
+    res.json({
+      ok: true,
+      data: {
+        sessions: sessions.map((s) => ({
+          ...s,
+          isCurrent: s.id === req.auth!.sessionId,
+        })),
+      },
+    });
+  })
+);
+
+// DELETE /api/v1/auth/sessions/:sessionId
+authRouter.delete(
+  '/sessions/:sessionId',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const result = await prisma.session.updateMany({
+      where: {
+        id: req.params.sessionId,
+        userId: req.auth!.userId,
+        revokedAt: null,
+      },
+      data: { revokedAt: new Date() },
+    });
+
+    if (result.count === 0) {
+      throw Errors.notFound('Session not found', 'SESSION_NOT_FOUND');
+    }
+
+    res.json({ ok: true, data: { revoked: true } });
+  })
+);

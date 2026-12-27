@@ -1,567 +1,653 @@
-import { paramStr } from '../../utils/params.js';
-import {
-  InstagramAccountStatus,
-  InstagramVerificationMethod,
-  InstagramVerificationStatus,
-  Prisma,
-} from '@prisma/client';
 import { Router } from 'express';
-import { z } from 'zod';
-import { env } from '../../config/env.js';
-import { withSystemRls } from '../../config/prisma.js';
-import { AuthenticatedRequest, requireUserAuth } from '../../middleware/auth.js';
-import { validateBody } from '../../middleware/validate.js';
-import { recordAuditLog } from '../../services/auditService.js';
-import { computeBaseQualityScore } from '../../services/rankingService.js';
-import { generateBioVerificationCode, normalizeIgUsername } from '../../utils/crypto.js';
 import {
-  BadRequestError,
-  ConflictError,
-  ForbiddenError,
-  NotFoundError,
-  ServiceUnavailableError,
-} from '../../utils/errors.js';
+  CampaignStatus,
+  InstagramAccountStatus,
+  NotificationCategory,
+} from '@prisma/client';
+import { z } from 'zod';
+import { prisma } from '../../config/db';
+import { env } from '../../config/env';
+import { requireAuth } from '../../middleware/auth';
+import { writeActionLimiter } from '../../middleware/rateLimit';
+import { getMaxInstagramLinksLimit } from '../../utils/audit';
+import { generateInstagramVerificationCode } from '../../utils/crypto';
+import { asyncHandler, Errors } from '../../utils/errors';
+import { createNotification } from '../notifications/notification.service';
 
-const router = Router();
+export const instagramRouter = Router();
 
-const createIgAccountSchema = z.object({
+// All Instagram management routes require an authenticated MESSURGE session
+instagramRouter.use(requireAuth);
+
+const IG_USERNAME_REGEX = /^(?!.*\.\.)(?!.*\.$)[a-z0-9._]{1,30}$/;
+
+const linkInstagramSchema = z.object({
   username: z
     .string()
-    .min(2)
-    .max(32)
-    .regex(/^@?[a-zA-Z0-9._]+$/, 'Invalid Instagram handle format'),
-  displayName: z.string().min(1).max(80),
-  bio: z.string().max(300).optional(),
-  category: z.string().min(2).max(50),
-  region: z.string().max(60).optional(),
-  language: z.string().max(16).optional(),
-  profileImageUrl: z.string().url().max(500).optional(),
-  optedInForDiscovery: z.boolean().optional().default(true),
+    .trim()
+    .transform((v) => v.replace(/^@+/, '').toLowerCase())
+    .refine((v) => IG_USERNAME_REGEX.test(v), {
+      message: 'Enter a valid Instagram username (1-30 chars, letters, numbers, . or _)',
+    }),
+  displayName: z.string().trim().min(1).max(80).optional(),
+  bio: z.string().trim().max(300).optional(),
+  category: z.string().trim().max(60).optional(),
+  profileImageUrl: z
+    .string()
+    .trim()
+    .url()
+    .max(500)
+    .optional()
+    .or(z.literal('')),
 });
 
-const updateIgAccountSchema = z.object({
-  displayName: z.string().min(1).max(80).optional(),
-  bio: z.string().max(300).nullable().optional(),
-  category: z.string().min(2).max(50).optional(),
-  region: z.string().max(60).nullable().optional(),
-  language: z.string().max(16).nullable().optional(),
-  profileImageUrl: z.string().url().max(500).nullable().optional(),
-  optedInForDiscovery: z.boolean().optional(),
+const updateInstagramSchema = z.object({
+  displayName: z.string().trim().min(1).max(80).nullable().optional(),
+  bio: z.string().trim().max(300).nullable().optional(),
+  category: z.string().trim().max(60).nullable().optional(),
+  profileImageUrl: z
+    .string()
+    .trim()
+    .url()
+    .max(500)
+    .nullable()
+    .optional()
+    .or(z.literal('')),
 });
 
-async function getUserAccountLimit(tx: Prisma.TransactionClient, userId: string): Promise<number> {
-  const user = await tx.user.findUniqueOrThrow({
-    where: { id: userId },
-    select: {
-      maxLinkedAccountsOverride: true,
-      subscriptions: {
-        where: { status: 'ACTIVE', expiresAt: { gt: new Date() } },
-        include: { plan: true },
-        orderBy: { expiresAt: 'desc' },
-        take: 1,
-      },
-    },
-  });
+const optInSchema = z.object({
+  isOptedIn: z.boolean(),
+});
 
-  if (user.maxLinkedAccountsOverride) return user.maxLinkedAccountsOverride;
-  if (user.subscriptions[0]?.plan?.maxLinkedIgAccounts) {
-    return user.subscriptions[0].plan.maxLinkedIgAccounts;
-  }
+const verifyBioSchema = z.object({
+  // Only respected when NODE_ENV=development for local Termux testing
+  devConfirm: z.boolean().optional(),
+});
 
-  const setting = await tx.systemSetting.findUnique({ where: { key: 'max_linked_instagram_accounts' } });
-  const configured = (setting?.value as { defaultLimit?: number } | null)?.defaultLimit;
-  return configured ?? env.MAX_LINKED_IG_ACCOUNTS_DEFAULT;
+function computeBaseCompletenessScore(profile: {
+  displayName?: string | null;
+  bio?: string | null;
+  category?: string | null;
+  profileImageUrl?: string | null;
+  isVerified: boolean;
+}): number {
+  let filled = 0;
+  if (profile.displayName) filled += 2;
+  if (profile.bio) filled += 2;
+  if (profile.category) filled += 2;
+  if (profile.profileImageUrl) filled += 2;
+  if (profile.isVerified) filled += 2;
+  // Completeness weight starts at up to 10 points out of 100
+  return Math.min(10, filled);
 }
 
-router.get('/', requireUserAuth, async (req: AuthenticatedRequest, res, next) => {
-  try {
-    const userId = req.authUser!.userId;
-    const data = await withSystemRls(async (tx) => {
-      const limit = await getUserAccountLimit(tx, userId);
-      const accounts = await tx.instagramAccount.findMany({
-        where: { userId, deletedAt: null },
-        include: {
-          discoveryProfile: {
-            select: {
-              id: true,
-              messurgeScore: true,
-              totalImpressions: true,
-              totalUniqueVisits: true,
-              totalLinkOpens: true,
-              totalSaves: true,
-              optedIn: true,
-              isEligible: true,
-            },
-          },
-          _count: {
-            select: { campaigns: true },
-          },
-        },
-        orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }],
-      });
-      return { limit, accounts };
-    });
+function serializeOwnerInstagramAccount(account: {
+  id: string;
+  username: string;
+  profileUrl: string;
+  displayName: string | null;
+  bio: string | null;
+  category: string | null;
+  profileImageUrl: string | null;
+  verificationCode: string | null;
+  isVerified: boolean;
+  verifiedAt: Date | null;
+  isOptedIn: boolean;
+  verifiedFollowerCount: number | null;
+  followerSyncedAt: Date | null;
+  messurgeScore: number;
+  status: InstagramAccountStatus;
+  createdAt: Date;
+  updatedAt: Date;
+}) {
+  return {
+    id: account.id,
+    username: account.username,
+    profileUrl: account.profileUrl,
+    displayName: account.displayName,
+    bio: account.bio,
+    category: account.category,
+    profileImageUrl: account.profileImageUrl,
+    isVerified: account.isVerified,
+    verifiedAt: account.verifiedAt,
+    verificationCode: account.isVerified ? null : account.verificationCode,
+    isOptedIn: account.isOptedIn,
+    instagramFollowers: {
+      verifiedCount: account.verifiedFollowerCount,
+      displayLabel:
+        account.verifiedFollowerCount !== null
+          ? String(account.verifiedFollowerCount)
+          : 'Not verified',
+      lastSyncedAt: account.followerSyncedAt,
+    },
+    messurgeScore: Number(account.messurgeScore.toFixed(1)),
+    status: account.status,
+    createdAt: account.createdAt,
+    updatedAt: account.updatedAt,
+  };
+}
 
-    return res.json({
-      success: true,
-      data: {
-        maxAllowed: data.limit,
-        currentCount: data.accounts.length,
-        accounts: data.accounts.map((acc) => ({
-          ...acc,
-          followersDisplay:
-            acc.followersVerified && acc.followersCount !== null
-              ? `${acc.followersCount}`
-              : 'Not verified',
-        })),
+async function checkPublicBioForCode(
+  username: string,
+  verificationCode: string
+): Promise<{ matched: boolean; reachable: boolean }> {
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+
+    const res = await fetch(`https://www.instagram.com/${username}/`, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; MESSURGEVerify/1.0)',
+        Accept: 'text/html,application/xhtml+xml',
       },
     });
-  } catch (err) {
-    return next(err);
+    clearTimeout(timeout);
+
+    if (!res.ok) {
+      return { matched: false, reachable: false };
+    }
+
+    const html = await res.text();
+    const matched = html.toUpperCase().includes(verificationCode.toUpperCase());
+    return { matched, reachable: true };
+  } catch {
+    return { matched: false, reachable: false };
   }
-});
+}
 
-router.post('/', requireUserAuth, validateBody(createIgAccountSchema), async (req: AuthenticatedRequest, res, next) => {
-  try {
-    const userId = req.authUser!.userId;
-    const normalizedUsername = normalizeIgUsername(req.body.username);
+// GET /api/v1/instagram
+instagramRouter.get(
+  '/',
+  asyncHandler(async (req, res) => {
+    const userId = req.auth!.userId;
+    const [accounts, maxLinks] = await Promise.all([
+      prisma.instagramAccount.findMany({
+        where: { userId, status: { not: InstagramAccountStatus.UNLINKED } },
+        orderBy: { createdAt: 'desc' },
+      }),
+      getMaxInstagramLinksLimit(),
+    ]);
 
-    const created = await withSystemRls(async (tx) => {
-      const maxAllowed = await getUserAccountLimit(tx, userId);
-      const existingCount = await tx.instagramAccount.count({
-        where: { userId, deletedAt: null },
-      });
-
-      if (existingCount >= maxAllowed) {
-        throw new ForbiddenError(
-          `Account limit reached. You can link up to ${maxAllowed} Instagram profiles.`,
-          'INSTAGRAM_LIMIT_REACHED',
-        );
-      }
-
-      // Check duplicate ownership of this handle across active accounts
-      const alreadyOwned = await tx.instagramAccount.findFirst({
-        where: {
-          username: normalizedUsername,
-          deletedAt: null,
-          OR: [{ userId }, { verificationStatus: InstagramVerificationStatus.VERIFIED }],
-        },
-      });
-      if (alreadyOwned) {
-        throw new ConflictError(
-          alreadyOwned.userId === userId
-            ? 'You have already linked this Instagram profile.'
-            : 'This Instagram profile is already verified by another MESSURGE account.',
-          'INSTAGRAM_ALREADY_LINKED',
-        );
-      }
-
-      const verificationCode = generateBioVerificationCode();
-      const isFirst = existingCount === 0;
-      const baseScore = await computeBaseQualityScore(tx, {
-        bio: req.body.bio ?? null,
-        profileImageUrl: req.body.profileImageUrl ?? null,
-        category: req.body.category,
-        region: req.body.region ?? null,
-        language: req.body.language ?? 'en',
-        verificationStatus: InstagramVerificationStatus.PENDING_VERIFICATION,
-        optedInForDiscovery: req.body.optedInForDiscovery,
-        totalImpressions: 0,
-        totalUniqueVisits: 0,
-        totalLinkOpens: 0,
-        totalSaves: 0,
-        totalSkips: 0,
-        totalReports: 0,
-      });
-
-      const account = await tx.instagramAccount.create({
-        data: {
-          userId,
-          username: normalizedUsername,
-          displayName: req.body.displayName.trim(),
-          bio: req.body.bio?.trim() || null,
-          category: req.body.category.trim(),
-          region: req.body.region?.trim() || null,
-          language: req.body.language?.trim() || 'en',
-          profileImageUrl: req.body.profileImageUrl || null,
-          isPrimary: isFirst,
-          optedInForDiscovery: req.body.optedInForDiscovery,
-          verificationStatus: InstagramVerificationStatus.PENDING_VERIFICATION,
-          verificationMethod: InstagramVerificationMethod.MANUAL_BIO_CODE,
-          verificationCode,
-          followersCount: null,
-          followersVerified: false,
-          status: InstagramAccountStatus.ACTIVE,
-          messurgeScore: baseScore.score,
-          scoreBreakdown: baseScore.breakdown as Prisma.InputJsonValue,
-          lastScoredAt: new Date(),
-        },
-      });
-
-      await tx.discoveryProfile.create({
-        data: {
-          instagramAccountId: account.id,
-          username: account.username,
-          displayName: account.displayName,
-          bio: account.bio,
-          profileImageUrl: account.profileImageUrl,
-          category: account.category,
-          region: account.region,
-          language: account.language,
-          followersCount: null,
-          followersVerified: false,
-          messurgeScore: baseScore.score,
-          scoreBreakdown: baseScore.breakdown as Prisma.InputJsonValue,
-          isEligible: false, // Becomes eligible once verified & opted in
-          optedIn: account.optedInForDiscovery,
-        },
-      });
-
-      await recordAuditLog(
-        {
-          actorType: 'USER',
-          actorId: userId,
-          action: 'INSTAGRAM_ACCOUNT_ADDED',
-          resourceType: 'InstagramAccount',
-          resourceId: account.id,
-          newState: { username: account.username, method: 'MANUAL_BIO_CODE' },
-        },
-        tx,
-      );
-
-      return account;
-    });
-
-    return res.status(201).json({
-      success: true,
+    res.json({
+      ok: true,
       data: {
-        ...created,
-        verificationInstructions: `Add code "${created.verificationCode}" temporarily to your Instagram bio for @${created.username} (never share your password), then confirm verification.`,
+        maxAllowedLinks: maxLinks,
+        activeCount: accounts.filter(
+          (a) => a.status === InstagramAccountStatus.ACTIVE
+        ).length,
+        accounts: accounts.map(serializeOwnerInstagramAccount),
       },
     });
-  } catch (err) {
-    return next(err);
-  }
-});
+  })
+);
 
-router.post('/:id/verify-manual', requireUserAuth, async (req: AuthenticatedRequest, res, next) => {
-  try {
-    const userId = req.authUser!.userId;
-    const accountId = paramStr(req.params.id);
+// POST /api/v1/instagram
+instagramRouter.post(
+  '/',
+  writeActionLimiter,
+  asyncHandler(async (req, res) => {
+    const userId = req.auth!.userId;
+    const body = linkInstagramSchema.parse(req.body);
+    const maxLinks = await getMaxInstagramLinksLimit();
 
-    const verified = await withSystemRls(async (tx) => {
-      const account = await tx.instagramAccount.findFirst({
-        where: { id: accountId, userId, deletedAt: null },
-      });
-      if (!account) {
-        throw new NotFoundError('Instagram profile not found');
-      }
-      if (account.status === InstagramAccountStatus.SUSPENDED) {
-        throw new ForbiddenError('This Instagram profile is suspended');
-      }
-
-      // Ensure no other user verified this handle concurrently
-      const conflict = await tx.instagramAccount.findFirst({
-        where: {
-          username: account.username,
-          verificationStatus: InstagramVerificationStatus.VERIFIED,
-          deletedAt: null,
-          id: { not: account.id },
-        },
-      });
-      if (conflict) {
-        throw new ConflictError('This Instagram handle is already verified by another account');
-      }
-
-      const updatedScore = await computeBaseQualityScore(tx, {
-        bio: account.bio,
-        profileImageUrl: account.profileImageUrl,
-        category: account.category,
-        region: account.region,
-        language: account.language,
-        verificationStatus: InstagramVerificationStatus.VERIFIED,
-        optedInForDiscovery: account.optedInForDiscovery,
-        totalImpressions: 0,
-        totalUniqueVisits: 0,
-        totalLinkOpens: 0,
-        totalSaves: 0,
-        totalSkips: 0,
-        totalReports: 0,
-      });
-
-      const updated = await tx.instagramAccount.update({
-        where: { id: account.id },
-        data: {
-          verificationStatus: InstagramVerificationStatus.VERIFIED,
-          verificationRequestedAt: new Date(),
-          verifiedAt: new Date(),
-          followersVerified: false, // Manual bio verification NEVER marks follower count verified
-          followersCount: null,
-          messurgeScore: updatedScore.score,
-          scoreBreakdown: updatedScore.breakdown as Prisma.InputJsonValue,
-          lastScoredAt: new Date(),
-        },
-      });
-
-      await tx.discoveryProfile.update({
-        where: { instagramAccountId: account.id },
-        data: {
-          isEligible: updated.optedInForDiscovery && updated.status === InstagramAccountStatus.ACTIVE,
-          optedIn: updated.optedInForDiscovery,
-          messurgeScore: updatedScore.score,
-          scoreBreakdown: updatedScore.breakdown as Prisma.InputJsonValue,
-        },
-      });
-
-      return updated;
-    });
-
-    return res.json({
-      success: true,
-      data: {
-        ...verified,
-        followersDisplay: 'Not verified',
+    const activeCount = await prisma.instagramAccount.count({
+      where: {
+        userId,
+        status: InstagramAccountStatus.ACTIVE,
       },
     });
-  } catch (err) {
-    return next(err);
-  }
-});
 
-router.post('/:id/sync-meta', requireUserAuth, async (req: AuthenticatedRequest, res, next) => {
-  try {
-    const userId = req.authUser!.userId;
-    const account = await withSystemRls((tx) =>
-      tx.instagramAccount.findFirst({ where: { id: paramStr(req.params.id), userId, deletedAt: null } }),
-    );
-    if (!account) throw new NotFoundError('Instagram profile not found');
-
-    if (!env.META_APP_ID || !env.META_APP_SECRET) {
-      throw new ServiceUnavailableError(
-        'Official Meta Graph API credentials (META_APP_ID / META_APP_SECRET) are not configured. Follower counts remain Not verified.',
-        'META_API_NOT_CONFIGURED',
+    if (activeCount >= maxLinks) {
+      throw Errors.badRequest(
+        `You can link up to ${maxLinks} active Instagram profiles per MESSURGE account`,
+        'INSTAGRAM_LINK_LIMIT_REACHED',
+        { maxAllowedLinks: maxLinks }
       );
     }
 
-    // If Meta credentials were configured, official OAuth token exchange + Graph API sync runs here.
-    // Without user's Meta OAuth token, we return clear instructions rather than fabricating numbers.
-    throw new BadRequestError(
-      'Meta Graph API OAuth authorization is required to sync verified follower counts.',
-      'META_OAUTH_REQUIRED',
-    );
-  } catch (err) {
-    return next(err);
-  }
-});
-
-router.patch('/:id', requireUserAuth, validateBody(updateIgAccountSchema), async (req: AuthenticatedRequest, res, next) => {
-  try {
-    const userId = req.authUser!.userId;
-    const accountId = paramStr(req.params.id);
-
-    const updated = await withSystemRls(async (tx) => {
-      const existing = await tx.instagramAccount.findFirst({
-        where: { id: accountId, userId, deletedAt: null },
-        include: { discoveryProfile: true },
-      });
-      if (!existing) throw new NotFoundError('Instagram profile not found');
-
-      const merged = {
-        displayName: req.body.displayName ?? existing.displayName,
-        bio: req.body.bio !== undefined ? req.body.bio : existing.bio,
-        category: req.body.category ?? existing.category,
-        region: req.body.region !== undefined ? req.body.region : existing.region,
-        language: req.body.language !== undefined ? req.body.language : existing.language,
-        profileImageUrl:
-          req.body.profileImageUrl !== undefined ? req.body.profileImageUrl : existing.profileImageUrl,
-        optedInForDiscovery:
-          req.body.optedInForDiscovery !== undefined
-            ? req.body.optedInForDiscovery
-            : existing.optedInForDiscovery,
-      };
-
-      const scoreRes = await computeBaseQualityScore(tx, {
-        bio: merged.bio,
-        profileImageUrl: merged.profileImageUrl,
-        category: merged.category,
-        region: merged.region,
-        language: merged.language,
-        verificationStatus: existing.verificationStatus,
-        optedInForDiscovery: merged.optedInForDiscovery,
-        totalImpressions: existing.discoveryProfile?.totalImpressions ?? 0,
-        totalUniqueVisits: existing.discoveryProfile?.totalUniqueVisits ?? 0,
-        totalLinkOpens: existing.discoveryProfile?.totalLinkOpens ?? 0,
-        totalSaves: existing.discoveryProfile?.totalSaves ?? 0,
-        totalSkips: existing.discoveryProfile?.totalSkips ?? 0,
-        totalReports: existing.discoveryProfile?.totalReports ?? 0,
-      });
-
-      const acc = await tx.instagramAccount.update({
-        where: { id: accountId },
-        data: {
-          ...merged,
-          messurgeScore: scoreRes.score,
-          scoreBreakdown: scoreRes.breakdown as Prisma.InputJsonValue,
-          lastScoredAt: new Date(),
-        },
-      });
-
-      await tx.discoveryProfile.update({
-        where: { instagramAccountId: accountId },
-        data: {
-          displayName: merged.displayName,
-          bio: merged.bio,
-          category: merged.category,
-          region: merged.region,
-          language: merged.language,
-          profileImageUrl: merged.profileImageUrl,
-          optedIn: merged.optedInForDiscovery,
-          isEligible:
-            merged.optedInForDiscovery &&
-            acc.status === InstagramAccountStatus.ACTIVE &&
-            acc.verificationStatus === InstagramVerificationStatus.VERIFIED,
-          messurgeScore: scoreRes.score,
-          scoreBreakdown: scoreRes.breakdown as Prisma.InputJsonValue,
-        },
-      });
-
-      return acc;
+    const existing = await prisma.instagramAccount.findUnique({
+      where: { username: body.username },
     });
 
-    return res.json({ success: true, data: updated });
-  } catch (err) {
-    return next(err);
-  }
-});
-
-router.post('/:id/set-primary', requireUserAuth, async (req: AuthenticatedRequest, res, next) => {
-  try {
-    const userId = req.authUser!.userId;
-    const accountId = paramStr(req.params.id);
-
-    const updated = await withSystemRls(async (tx) => {
-      const target = await tx.instagramAccount.findFirst({
-        where: { id: accountId, userId, deletedAt: null },
-      });
-      if (!target) throw new NotFoundError('Instagram profile not found');
-
-      await tx.instagramAccount.updateMany({
-        where: { userId, deletedAt: null },
-        data: { isPrimary: false },
-      });
-
-      return tx.instagramAccount.update({
-        where: { id: accountId },
-        data: { isPrimary: true },
-      });
-    });
-
-    return res.json({ success: true, data: updated });
-  } catch (err) {
-    return next(err);
-  }
-});
-
-router.get('/:id/analytics', requireUserAuth, async (req: AuthenticatedRequest, res, next) => {
-  try {
-    const userId = req.authUser!.userId;
-    const accountId = paramStr(req.params.id);
-
-    const analytics = await withSystemRls(async (tx) => {
-      const account = await tx.instagramAccount.findFirst({
-        where: { id: accountId, userId, deletedAt: null },
-        include: {
-          discoveryProfile: true,
-          campaigns: {
-            include: { package: true },
-            orderBy: { createdAt: 'desc' },
-          },
-        },
-      });
-      if (!account) throw new NotFoundError('Instagram profile not found');
-
-      return {
-        accountId: account.id,
-        username: account.username,
-        messurgeScore: account.messurgeScore,
-        scoreBreakdown: account.scoreBreakdown,
-        followersCount: account.followersVerified ? account.followersCount : null,
-        followersVerified: account.followersVerified,
-        followersLastSyncedAt: account.followersLastSyncedAt,
-        followersDisplay:
-          account.followersVerified && account.followersCount !== null
-            ? `${account.followersCount}`
-            : 'Not verified',
-        metrics: {
-          impressions: account.discoveryProfile?.totalImpressions ?? 0,
-          uniqueVisits: account.discoveryProfile?.totalUniqueVisits ?? 0,
-          instagramLinkOpens: account.discoveryProfile?.totalLinkOpens ?? 0,
-          saves: account.discoveryProfile?.totalSaves ?? 0,
-        },
-        campaigns: account.campaigns,
-      };
-    });
-
-    return res.json({ success: true, data: analytics });
-  } catch (err) {
-    return next(err);
-  }
-});
-
-router.delete('/:id', requireUserAuth, async (req: AuthenticatedRequest, res, next) => {
-  try {
-    const userId = req.authUser!.userId;
-    const accountId = paramStr(req.params.id);
-
-    await withSystemRls(async (tx) => {
-      const account = await tx.instagramAccount.findFirst({
-        where: { id: accountId, userId, deletedAt: null },
-      });
-      if (!account) throw new NotFoundError('Instagram profile not found');
-
-      const activeCampaigns = await tx.campaign.count({
-        where: { instagramAccountId: accountId, status: { in: ['ACTIVE', 'PENDING'] } },
-      });
-      if (activeCampaigns > 0) {
-        throw new ConflictError(
-          'Cannot unlink an Instagram profile while it has active or pending promotion campaigns.',
-          'ACTIVE_CAMPAIGN_EXISTS',
+    if (existing) {
+      if (existing.status !== InstagramAccountStatus.UNLINKED) {
+        if (existing.userId === userId) {
+          throw Errors.conflict(
+            'This Instagram profile is already linked to your account',
+            'INSTAGRAM_ALREADY_LINKED'
+          );
+        }
+        throw Errors.conflict(
+          'This Instagram username is currently linked to another account',
+          'INSTAGRAM_USERNAME_TAKEN'
         );
       }
 
-      await tx.instagramAccount.update({
-        where: { id: accountId },
+      // Reactivate previously unlinked profile owned by the same user
+      if (existing.userId === userId) {
+        const verificationCode = generateInstagramVerificationCode();
+        const profileImageUrl = body.profileImageUrl || null;
+        const reactivated = await prisma.instagramAccount.update({
+          where: { id: existing.id },
+          data: {
+            displayName: body.displayName ?? existing.displayName,
+            bio: body.bio ?? existing.bio,
+            category: body.category ?? existing.category,
+            profileImageUrl:
+              body.profileImageUrl !== undefined
+                ? profileImageUrl
+                : existing.profileImageUrl,
+            verificationCode,
+            isVerified: false,
+            verifiedAt: null,
+            isOptedIn: false,
+            status: InstagramAccountStatus.ACTIVE,
+            messurgeScore: computeBaseCompletenessScore({
+              displayName: body.displayName ?? existing.displayName,
+              bio: body.bio ?? existing.bio,
+              category: body.category ?? existing.category,
+              profileImageUrl:
+                body.profileImageUrl !== undefined
+                  ? profileImageUrl
+                  : existing.profileImageUrl,
+              isVerified: false,
+            }),
+          },
+        });
+
+        res.status(201).json({
+          ok: true,
+          data: {
+            account: serializeOwnerInstagramAccount(reactivated),
+            verificationInstructions: `Place "${verificationCode}" temporarily in your Instagram bio, then run verification.`,
+          },
+        });
+        return;
+      }
+
+      throw Errors.conflict(
+        'This Instagram username cannot be re-linked automatically. Contact support if you are the current owner.',
+        'INSTAGRAM_RECLAIM_REQUIRED'
+      );
+    }
+
+    const verificationCode = generateInstagramVerificationCode();
+    const profileUrl = `https://www.instagram.com/${body.username}/`;
+    const profileImageUrl = body.profileImageUrl || null;
+
+    const account = await prisma.instagramAccount.create({
+      data: {
+        userId,
+        username: body.username,
+        profileUrl,
+        displayName: body.displayName ?? null,
+        bio: body.bio ?? null,
+        category: body.category ?? null,
+        profileImageUrl,
+        verificationCode,
+        isVerified: false,
+        isOptedIn: false,
+        messurgeScore: computeBaseCompletenessScore({
+          displayName: body.displayName ?? null,
+          bio: body.bio ?? null,
+          category: body.category ?? null,
+          profileImageUrl,
+          isVerified: false,
+        }),
+      },
+    });
+
+    res.status(201).json({
+      ok: true,
+      data: {
+        account: serializeOwnerInstagramAccount(account),
+        verificationInstructions: `Place "${verificationCode}" temporarily in your Instagram bio, then run verification.`,
+      },
+    });
+  })
+);
+
+// GET /api/v1/instagram/:id
+instagramRouter.get(
+  '/:id',
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const account = await prisma.instagramAccount.findFirst({
+      where: {
+        id,
+        userId: req.auth!.userId,
+        status: { not: InstagramAccountStatus.UNLINKED },
+      },
+    });
+
+    if (!account) {
+      throw Errors.notFound('Instagram profile not found', 'INSTAGRAM_NOT_FOUND');
+    }
+
+    res.json({
+      ok: true,
+      data: { account: serializeOwnerInstagramAccount(account) },
+    });
+  })
+);
+
+// PATCH /api/v1/instagram/:id
+instagramRouter.patch(
+  '/:id',
+  writeActionLimiter,
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const body = updateInstagramSchema.parse(req.body);
+
+    const existing = await prisma.instagramAccount.findFirst({
+      where: {
+        id,
+        userId: req.auth!.userId,
+        status: InstagramAccountStatus.ACTIVE,
+      },
+    });
+
+    if (!existing) {
+      throw Errors.notFound('Active Instagram profile not found', 'INSTAGRAM_NOT_FOUND');
+    }
+
+    const nextDisplayName =
+      body.displayName !== undefined ? body.displayName : existing.displayName;
+    const nextBio = body.bio !== undefined ? body.bio : existing.bio;
+    const nextCategory =
+      body.category !== undefined ? body.category : existing.category;
+    const nextImage =
+      body.profileImageUrl !== undefined
+        ? body.profileImageUrl || null
+        : existing.profileImageUrl;
+
+    const updated = await prisma.instagramAccount.update({
+      where: { id: existing.id },
+      data: {
+        displayName: nextDisplayName,
+        bio: nextBio,
+        category: nextCategory,
+        profileImageUrl: nextImage,
+        messurgeScore: Math.max(
+          existing.messurgeScore,
+          computeBaseCompletenessScore({
+            displayName: nextDisplayName,
+            bio: nextBio,
+            category: nextCategory,
+            profileImageUrl: nextImage,
+            isVerified: existing.isVerified,
+          })
+        ),
+      },
+    });
+
+    res.json({
+      ok: true,
+      data: { account: serializeOwnerInstagramAccount(updated) },
+    });
+  })
+);
+
+// POST /api/v1/instagram/:id/verification-code
+instagramRouter.post(
+  '/:id/verification-code',
+  writeActionLimiter,
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const existing = await prisma.instagramAccount.findFirst({
+      where: {
+        id,
+        userId: req.auth!.userId,
+        status: InstagramAccountStatus.ACTIVE,
+      },
+    });
+
+    if (!existing) {
+      throw Errors.notFound('Active Instagram profile not found', 'INSTAGRAM_NOT_FOUND');
+    }
+
+    if (existing.isVerified) {
+      res.json({
+        ok: true,
         data: {
-          status: InstagramAccountStatus.DELETED,
-          optedInForDiscovery: false,
-          isPrimary: false,
-          deletedAt: new Date(),
+          verified: true,
+          message: 'This Instagram profile is already verified.',
+        },
+      });
+      return;
+    }
+
+    const verificationCode = generateInstagramVerificationCode();
+    const updated = await prisma.instagramAccount.update({
+      where: { id: existing.id },
+      data: { verificationCode },
+    });
+
+    res.json({
+      ok: true,
+      data: {
+        account: serializeOwnerInstagramAccount(updated),
+        verificationInstructions: `Place "${verificationCode}" temporarily in your Instagram bio, then tap Verify.`,
+      },
+    });
+  })
+);
+
+// POST /api/v1/instagram/:id/verify-bio
+instagramRouter.post(
+  '/:id/verify-bio',
+  writeActionLimiter,
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const body = verifyBioSchema.parse(req.body ?? {});
+
+    const existing = await prisma.instagramAccount.findFirst({
+      where: {
+        id,
+        userId: req.auth!.userId,
+        status: InstagramAccountStatus.ACTIVE,
+      },
+    });
+
+    if (!existing) {
+      throw Errors.notFound('Active Instagram profile not found', 'INSTAGRAM_NOT_FOUND');
+    }
+
+    if (existing.isVerified) {
+      res.json({
+        ok: true,
+        data: {
+          verified: true,
+          account: serializeOwnerInstagramAccount(existing),
+        },
+      });
+      return;
+    }
+
+    if (!existing.verificationCode) {
+      throw Errors.badRequest(
+        'Generate a verification code first before verifying',
+        'VERIFICATION_CODE_MISSING'
+      );
+    }
+
+    let verified = false;
+    if (env.isDevelopment && body.devConfirm === true) {
+      verified = true;
+    } else {
+      const check = await checkPublicBioForCode(
+        existing.username,
+        existing.verificationCode
+      );
+      if (!check.reachable) {
+        throw Errors.badRequest(
+          'Could not fetch the public Instagram profile automatically. Ensure the account is public or request manual verification from Support.',
+          'INSTAGRAM_PROFILE_UNREACHABLE'
+        );
+      }
+      verified = check.matched;
+    }
+
+    if (!verified) {
+      throw Errors.badRequest(
+        `Verification code "${existing.verificationCode}" was not found in the public bio for @${existing.username}.`,
+        'VERIFICATION_CODE_NOT_FOUND'
+      );
+    }
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const saved = await tx.instagramAccount.update({
+        where: { id: existing.id },
+        data: {
+          isVerified: true,
+          verifiedAt: new Date(),
+          verificationCode: null,
+          messurgeScore: Math.max(
+            existing.messurgeScore,
+            computeBaseCompletenessScore({
+              displayName: existing.displayName,
+              bio: existing.bio,
+              category: existing.category,
+              profileImageUrl: existing.profileImageUrl,
+              isVerified: true,
+            })
+          ),
         },
       });
 
-      await tx.discoveryProfile.updateMany({
-        where: { instagramAccountId: accountId },
-        data: { isEligible: false, optedIn: false },
-      });
+      await createNotification(
+        {
+          userId: req.auth!.userId,
+          category: NotificationCategory.PROFILE,
+          title: 'Instagram profile verified',
+          body: `@${existing.username} ownership is verified. You can now opt in to Discover.`,
+          metadata: { instagramAccountId: existing.id },
+        },
+        tx
+      );
 
-      if (account.isPrimary) {
-        const nextPrimary = await tx.instagramAccount.findFirst({
-          where: { userId, deletedAt: null, id: { not: accountId } },
-          orderBy: { createdAt: 'asc' },
-        });
-        if (nextPrimary) {
-          await tx.instagramAccount.update({
-            where: { id: nextPrimary.id },
-            data: { isPrimary: true },
-          });
-        }
-      }
+      return saved;
     });
 
-    return res.json({ success: true, data: { message: 'Instagram profile unlinked.' } });
-  } catch (err) {
-    return next(err);
-  }
-});
+    res.json({
+      ok: true,
+      data: {
+        verified: true,
+        account: serializeOwnerInstagramAccount(updated),
+      },
+    });
+  })
+);
 
-export const instagramRouter = router;
+// PATCH /api/v1/instagram/:id/opt-in
+instagramRouter.patch(
+  '/:id/opt-in',
+  writeActionLimiter,
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const { isOptedIn } = optInSchema.parse(req.body);
+
+    const existing = await prisma.instagramAccount.findFirst({
+      where: {
+        id,
+        userId: req.auth!.userId,
+        status: InstagramAccountStatus.ACTIVE,
+      },
+    });
+
+    if (!existing) {
+      throw Errors.notFound('Active Instagram profile not found', 'INSTAGRAM_NOT_FOUND');
+    }
+
+    if (isOptedIn && !existing.isVerified) {
+      throw Errors.badRequest(
+        'Verify ownership of this Instagram profile before opting into Discover',
+        'PROFILE_VERIFICATION_REQUIRED'
+      );
+    }
+
+    if (!isOptedIn) {
+      const runningCampaign = await prisma.campaign.findFirst({
+        where: {
+          instagramAccountId: existing.id,
+          status: { in: [CampaignStatus.ACTIVE, CampaignStatus.PAUSED] },
+        },
+        select: { id: true, status: true },
+      });
+
+      if (runningCampaign) {
+        throw Errors.conflict(
+          'Cannot disable Discover visibility while a promotional campaign is active or paused for this profile',
+          'ACTIVE_CAMPAIGN_EXISTS'
+        );
+      }
+    }
+
+    const updated = await prisma.instagramAccount.update({
+      where: { id: existing.id },
+      data: { isOptedIn },
+    });
+
+    res.json({
+      ok: true,
+      data: { account: serializeOwnerInstagramAccount(updated) },
+    });
+  })
+);
+
+// DELETE /api/v1/instagram/:id (Unlink profile)
+instagramRouter.delete(
+  '/:id',
+  writeActionLimiter,
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const existing = await prisma.instagramAccount.findFirst({
+      where: {
+        id,
+        userId: req.auth!.userId,
+        status: { not: InstagramAccountStatus.UNLINKED },
+      },
+    });
+
+    if (!existing) {
+      throw Errors.notFound('Instagram profile not found', 'INSTAGRAM_NOT_FOUND');
+    }
+
+    const blockingCampaign = await prisma.campaign.findFirst({
+      where: {
+        instagramAccountId: existing.id,
+        status: {
+          in: [
+            CampaignStatus.ACTIVE,
+            CampaignStatus.PAUSED,
+            CampaignStatus.AWAITING_VERIFICATION,
+          ],
+        },
+      },
+      select: { id: true, status: true },
+    });
+
+    if (blockingCampaign) {
+      throw Errors.conflict(
+        'Cannot unlink an Instagram profile with an active, paused, or payment-pending campaign',
+        'ACTIVE_CAMPAIGN_BLOCKS_UNLINK'
+      );
+    }
+
+    await prisma.instagramAccount.update({
+      where: { id: existing.id },
+      data: {
+        status: InstagramAccountStatus.UNLINKED,
+        isOptedIn: false,
+        verificationCode: null,
+      },
+    });
+
+    res.json({
+      ok: true,
+      data: { unlinked: true, id: existing.id },
+    });
+  })
+);

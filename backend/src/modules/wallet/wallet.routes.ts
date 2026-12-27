@@ -1,139 +1,141 @@
-import { WalletTransactionType } from '@prisma/client';
 import { Router } from 'express';
-import { withSystemRls } from '../../config/prisma.js';
-import { AuthenticatedRequest, requireUserAuth } from '../../middleware/auth.js';
+import { WalletTransactionType } from '@prisma/client';
+import { z } from 'zod';
+import { prisma } from '../../config/db';
+import { env } from '../../config/env';
+import { requireAuth } from '../../middleware/auth';
+import { asyncHandler } from '../../utils/errors';
+import { getWalletSummary } from './wallet.service';
 
-const router = Router();
+export const walletRouter = Router();
 
-router.get('/', requireUserAuth, async (req: AuthenticatedRequest, res, next) => {
-  try {
-    const userId = req.authUser!.userId;
-    const data = await withSystemRls(async (tx) => {
-      const wallet = await tx.walletAccount.findUniqueOrThrow({
-        where: { userId },
-      });
-      const linkedProfiles = await tx.instagramAccount.findMany({
-        where: { userId, deletedAt: null },
-        select: { id: true, username: true, displayName: true, isPrimary: true },
-      });
-      const recentTransactions = await tx.walletTransaction.findMany({
-        where: { userId },
-        include: {
-          instagramAccount: { select: { id: true, username: true } },
-          campaign: { select: { id: true, name: true, status: true } },
-        },
-        orderBy: { createdAt: 'desc' },
-        take: 15,
-      });
+walletRouter.use(requireAuth);
 
-      return { wallet, linkedProfiles, recentTransactions };
-    });
-
-    return res.json({
-      success: true,
-      data: {
-        walletId: data.wallet.id,
-        sharedAcrossAccounts: true,
-        availableBalance: data.wallet.availableBalance,
-        pendingBalance: data.wallet.pendingBalance,
-        totalEarned: data.wallet.totalEarned,
-        totalSpent: data.wallet.totalSpent,
-        linkedInstagramProfiles: data.linkedProfiles,
-        recentTransactions: data.recentTransactions,
-      },
-    });
-  } catch (err) {
-    return next(err);
-  }
+const ledgerQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(20),
+  type: z.nativeEnum(WalletTransactionType).optional(),
 });
 
-router.get('/transactions', requireUserAuth, async (req: AuthenticatedRequest, res, next) => {
-  try {
-    const userId = req.authUser!.userId;
-    const typeFilter = req.query.type as WalletTransactionType | undefined;
-    const instagramAccountId = req.query.instagramAccountId as string | undefined;
-    const limit = Math.min(Number(req.query.limit) || 50, 100);
-    const offset = Math.max(Number(req.query.offset) || 0, 0);
+function startOfUtcDay(date = new Date()): Date {
+  return new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate())
+  );
+}
 
-    const data = await withSystemRls(async (tx) => {
-      const where = {
-        userId,
-        ...(typeFilter ? { transactionType: typeFilter } : {}),
-        ...(instagramAccountId ? { instagramAccountId } : {}),
-      };
-
-      const [items, total] = await Promise.all([
-        tx.walletTransaction.findMany({
-          where,
-          include: {
-            instagramAccount: { select: { id: true, username: true } },
-            campaign: { select: { id: true, name: true } },
-          },
-          orderBy: { createdAt: 'desc' },
-          take: limit,
-          skip: offset,
-        }),
-        tx.walletTransaction.count({ where }),
-      ]);
-
-      return { items, total };
-    });
-
-    return res.json({
-      success: true,
-      data: {
-        items: data.items,
-        pagination: { total: data.total, limit, offset },
-      },
-    });
-  } catch (err) {
-    return next(err);
-  }
-});
-
-router.get('/earnings', requireUserAuth, async (req: AuthenticatedRequest, res, next) => {
-  try {
-    const userId = req.authUser!.userId;
-    const items = await withSystemRls((tx) =>
-      tx.rewardEvent.findMany({
-        where: { userId },
-        include: {
-          rule: { select: { key: true, name: true, activityType: true } },
-          instagramAccount: { select: { id: true, username: true } },
-        },
-        orderBy: { createdAt: 'desc' },
-        take: 100,
-      }),
-    );
-
-    return res.json({ success: true, data: items });
-  } catch (err) {
-    return next(err);
-  }
-});
-
-router.get('/spending', requireUserAuth, async (req: AuthenticatedRequest, res, next) => {
-  try {
-    const userId = req.authUser!.userId;
-    const items = await withSystemRls((tx) =>
-      tx.walletTransaction.findMany({
+// GET /api/v1/wallet
+walletRouter.get(
+  '/',
+  asyncHandler(async (req, res) => {
+    const userId = req.auth!.userId;
+    const [wallet, earnedTodayAgg, discoveryRule] = await Promise.all([
+      getWalletSummary(userId),
+      prisma.walletTransaction.aggregate({
         where: {
           userId,
-          transactionType: { in: [WalletTransactionType.CAMPAIGN_SPEND, WalletTransactionType.REVERSAL_DEBIT] },
+          type: WalletTransactionType.DISCOVERY_REWARD,
+          createdAt: { gte: startOfUtcDay() },
         },
-        include: {
-          instagramAccount: { select: { id: true, username: true } },
-          campaign: { select: { id: true, name: true, status: true } },
-        },
-        orderBy: { createdAt: 'desc' },
-        take: 100,
+        _sum: { amount: true },
       }),
-    );
+      prisma.rewardRule.findUnique({
+        where: { key: 'DISCOVERY_VIEW' },
+        select: { pointsAmount: true, dailyCap: true, isActive: true },
+      }),
+    ]);
 
-    return res.json({ success: true, data: items });
-  } catch (err) {
-    return next(err);
-  }
-});
+    const dailyCap = discoveryRule?.dailyCap ?? env.DAILY_REWARD_CAP_POINTS;
+    const earnedToday = earnedTodayAgg._sum.amount ?? 0;
 
-export const walletRouter = router;
+    res.json({
+      ok: true,
+      data: {
+        wallet,
+        dailyDiscoveryProgress: {
+          earnedToday,
+          dailyCap,
+          remainingToday: Math.max(0, dailyCap - earnedToday),
+          rewardsActive: discoveryRule ? discoveryRule.isActive : true,
+        },
+        note: 'One shared MESSURGE points wallet is used across all your linked Instagram profiles.',
+      },
+    });
+  })
+);
+
+// GET /api/v1/wallet/transactions
+walletRouter.get(
+  '/transactions',
+  asyncHandler(async (req, res) => {
+    const query = ledgerQuerySchema.parse(req.query);
+    const userId = req.auth!.userId;
+    const skip = (query.page - 1) * query.limit;
+
+    const whereClause = {
+      userId,
+      ...(query.type ? { type: query.type } : {}),
+    };
+
+    const [items, total] = await Promise.all([
+      prisma.walletTransaction.findMany({
+        where: whereClause,
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: query.limit,
+        select: {
+          id: true,
+          type: true,
+          status: true,
+          amount: true,
+          balanceAfter: true,
+          referenceType: true,
+          referenceId: true,
+          description: true,
+          createdAt: true,
+        },
+      }),
+      prisma.walletTransaction.count({ where: whereClause }),
+    ]);
+
+    res.json({
+      ok: true,
+      data: {
+        items,
+        pagination: {
+          page: query.page,
+          limit: query.limit,
+          total,
+          totalPages: Math.ceil(total / query.limit),
+        },
+      },
+    });
+  })
+);
+
+// GET /api/v1/wallet/reward-rules
+walletRouter.get(
+  '/reward-rules',
+  asyncHandler(async (_req, res) => {
+    const rules = await prisma.rewardRule.findMany({
+      where: { isActive: true },
+      orderBy: { key: 'asc' },
+      select: {
+        key: true,
+        name: true,
+        description: true,
+        pointsAmount: true,
+        dailyCap: true,
+        cooldownSeconds: true,
+      },
+    });
+
+    res.json({
+      ok: true,
+      data: {
+        rules,
+        prohibitedCondition:
+          'Following an Instagram account is always voluntary and never rewarded with points.',
+      },
+    });
+  })
+);

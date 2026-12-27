@@ -1,102 +1,76 @@
 generator client {
-  provider = "prisma-client-js"
+  provider   = "prisma-client-js"
+  engineType = "client"
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// =========================
+// ENUMS
+// =========================
+
+enum UserRole {
+  USER
+  SUPER_ADMIN
+  PAYMENT_ADMIN
+  CAMPAIGN_ADMIN
+  SUPPORT_ADMIN
 }
 
 enum UserStatus {
-  PENDING_VERIFICATION
   ACTIVE
   SUSPENDED
   DELETED
-}
-
-enum InstagramVerificationStatus {
-  PENDING_VERIFICATION
-  VERIFIED
-  REJECTED
-  SUSPENDED
-}
-
-enum InstagramVerificationMethod {
-  MANUAL_BIO_CODE
-  META_GRAPH_API
 }
 
 enum InstagramAccountStatus {
   ACTIVE
-  PAUSED
+  UNLINKED
   SUSPENDED
-  DELETED
 }
 
 enum WalletTransactionType {
-  ONBOARDING_BONUS
-  REWARD_EARN
-  REFERRAL_BONUS
+  DISCOVERY_REWARD
+  REFERRAL_REWARD
   CAMPAIGN_SPEND
-  PAYMENT_CREDIT
-  REFUND_CREDIT
-  REVERSAL_DEBIT
-  ADMIN_ADJUSTMENT
-  EXPIRATION_DEBIT
+  ADMIN_CREDIT
+  ADMIN_DEBIT
+  REFUND
 }
 
 enum WalletTransactionStatus {
   PENDING
   COMPLETED
+  REVERSED
   FAILED
-  REVERSED
 }
 
-enum RewardActivityType {
-  DISCOVERY_SESSION
-  PROMOTED_PROFILE_VIEW
-  ONBOARDING
-  REFERRAL_VERIFIED
-  PROMO_CAMPAIGN_TASK
-  ADMIN_APPROVED_TASK
+enum DiscoveryEventType {
+  IMPRESSION
+  UNIQUE_VISIT
+  LINK_OPEN
+  ELIGIBLE_VIEW_REWARD
 }
 
-enum RewardEventStatus {
-  PENDING
-  GRANTED
-  REJECTED
-  REVERSED
-  FLAGGED
+enum CampaignFundingSource {
+  POINTS
+  PAYMENT
 }
 
 enum CampaignStatus {
-  DRAFT
+  CREATED
   PENDING
+  AWAITING_VERIFICATION
   ACTIVE
   PAUSED
   COMPLETED
+  EXPIRED
   CANCELLED
-  REFUNDED
-}
-
-enum FundingSource {
-  POINTS
-  GPAY_UPI
-  GATEWAY
-  GOOGLE_PLAY
-}
-
-enum PaymentMethod {
-  GPAY_UPI
-  GOOGLE_PLAY
-  RAZORPAY
-  WALLET_POINTS
-}
-
-enum PaymentPurpose {
-  CAMPAIGN_PACKAGE
-  POINTS_PACK
-  PREMIUM_SUBSCRIPTION
+  REJECTED
 }
 
 enum PaymentStatus {
@@ -109,841 +83,375 @@ enum PaymentStatus {
   REFUNDED
 }
 
-enum VerificationDecision {
+enum ReferralStatus {
   PENDING
-  APPROVED
+  QUALIFIED
+  REWARDED
   REJECTED
 }
 
-enum ReferralStatus {
-  PENDING
-  VERIFIED
-  REWARDED
-  FLAGGED
-  REVERSED
+enum NotificationCategory {
+  AUTH
+  PROFILE
+  WALLET
+  CAMPAIGN
+  PAYMENT
+  REFERRAL
+  SUPPORT
+  SECURITY
+  ANNOUNCEMENT
 }
 
-enum SubscriptionStatus {
-  PENDING
-  ACTIVE
-  EXPIRED
-  CANCELLED
-}
-
-enum NotificationType {
-  REGISTRATION_SUCCESS
-  EMAIL_VERIFICATION
-  POINTS_EARNED
-  CAMPAIGN_STARTED
-  CAMPAIGN_COMPLETED
-  PAYMENT_PENDING
-  PAYMENT_SUCCESS
-  PAYMENT_FAILED
-  REFERRAL_REWARD
-  PROMOTION_OPPORTUNITY
-  SECURITY_ALERT
-  SUPPORT_RESPONSE
-}
-
-enum TicketStatus {
+enum SupportTicketStatus {
   OPEN
   IN_PROGRESS
+  WAITING_FOR_USER
   RESOLVED
   CLOSED
 }
 
-enum TicketPriority {
-  LOW
-  MEDIUM
-  HIGH
-}
-
-enum ReportReason {
-  SPAM
-  INAPPROPRIATE
-  FAKE_PROMISE
-  HARASSMENT
-  IMPERSONATION
-  OTHER
-}
-
-enum ReportStatus {
-  OPEN
-  UNDER_REVIEW
-  ACTION_TAKEN
-  DISMISSED
-}
-
-enum AdminRoleName {
-  SUPER_ADMIN
-  PAYMENT_ADMIN
-  CAMPAIGN_ADMIN
-  SUPPORT_ADMIN
-}
+// =========================
+// IDENTITY & SESSIONS
+// =========================
 
 model User {
-  id                         String     @id @default(uuid())
-  email                      String     @unique
-  username                   String     @unique
-  passwordHash               String     @map("password_hash")
-  status                     UserStatus @default(PENDING_VERIFICATION)
-  emailVerified              Boolean    @default(false) @map("email_verified")
-  emailVerificationTokenHash String?    @map("email_verification_token_hash")
-  emailVerificationExpiresAt DateTime?  @map("email_verification_expires_at")
-  passwordResetTokenHash     String?    @map("password_reset_token_hash")
-  passwordResetExpiresAt     DateTime?  @map("password_reset_expires_at")
-  referralCode               String     @unique @map("referral_code")
-  referredByUserId           String?    @map("referred_by_user_id")
-  registrationDeviceHash     String?    @map("registration_device_hash")
-  registrationIpHash         String?    @map("registration_ip_hash")
-  fraudFlagsCount            Int        @default(0) @map("fraud_flags_count")
-  suspiciousFlag             Boolean    @default(false) @map("suspicious_flag")
-  maxLinkedAccountsOverride  Int?       @map("max_linked_accounts_override")
-  deletedAt                  DateTime?  @map("deleted_at")
-  createdAt                  DateTime   @default(now()) @map("created_at")
-  updatedAt                  DateTime   @updatedAt @map("updated_at")
+  id                     String     @id @default(uuid())
+  email                  String     @unique
+  passwordHash           String
+  displayName            String
+  role                   UserRole   @default(USER)
+  status                 UserStatus @default(ACTIVE)
+  emailVerified          Boolean    @default(false)
+  emailVerifyTokenHash   String?
+  passwordResetTokenHash String?
+  passwordResetExpiresAt DateTime?
+  referralCode           String     @unique
+  referredByUserId       String?
+  fcmToken               String?
+  lastLoginAt            DateTime?
+  createdAt              DateTime   @default(now())
+  updatedAt              DateTime   @updatedAt
 
-  profile               UserProfile?
-  sessions              UserSession[]
-  instagramAccounts     InstagramAccount[]
-  walletAccount         WalletAccount?
-  walletTransactions    WalletTransaction[]
-  rewardEvents          RewardEvent[]
-  discoverySessions     DiscoverySession[]
-  discoveryImpressions  DiscoveryImpression[]
-  profileVisits         ProfileVisit[]
-  savedProfiles         SavedProfile[]
-  campaigns             Campaign[]
-  payments              Payment[]
-  paymentVerifications  PaymentVerification[]
-  referralsSent         Referral[]            @relation("ReferralsSent")
-  referralReceived      Referral?             @relation("ReferralReceived")
-  subscriptions         Subscription[]
-  notifications         Notification[]
-  deviceTokens          DeviceToken[]
-  supportTickets        SupportTicket[]
-  reportsFiled          Report[]
+  referredBy        User?               @relation("UserReferrals", fields: [referredByUserId], references: [id])
+  referredUsers     User[]              @relation("UserReferrals")
+  sessions          Session[]
+  instagramAccounts InstagramAccount[]
+  wallet            WalletAccount?
+  walletTxns        WalletTransaction[]
+  campaigns         Campaign[]
+  paymentOrders     PaymentOrder[]
+  discoveryEvents   DiscoveryEvent[]
+  referralsMade     Referral[]          @relation("ReferrerRelation")
+  referralReceived  Referral?           @relation("ReferredRelation")
+  notifications     Notification[]
+  supportTickets    SupportTicket[]     @relation("TicketOwner")
+  assignedTickets   SupportTicket[]     @relation("TicketAssignee")
+  supportMessages   SupportMessage[]
+  reviewedPayments  PaymentOrder[]      @relation("PaymentReviewer")
+  auditLogs         AuditLog[]
 
-  @@index([status])
-  @@index([referralCode])
-  @@index([suspiciousFlag])
-  @@map("users")
+  @@index([status, createdAt])
+  @@index([role])
 }
 
-model UserProfile {
-  id                  String   @id @default(uuid())
-  userId              String   @unique @map("user_id")
-  displayName         String   @map("display_name")
-  avatarUrl           String?  @map("avatar_url")
-  bio                 String?
-  preferredCategories String[] @default([]) @map("preferred_categories")
-  preferredRegion     String?  @map("preferred_region")
-  preferredLanguage   String?  @default("en") @map("preferred_language")
-  notifyPoints        Boolean  @default(true) @map("notify_points")
-  notifyCampaigns     Boolean  @default(true) @map("notify_campaigns")
-  notifyPayments      Boolean  @default(true) @map("notify_payments")
-  notifyPromotions    Boolean  @default(true) @map("notify_promotions")
-  notifySecurity      Boolean  @default(true) @map("notify_security")
-  createdAt           DateTime @default(now()) @map("created_at")
-  updatedAt           DateTime @updatedAt @map("updated_at")
+model Session {
+  id               String    @id @default(uuid())
+  userId           String
+  refreshTokenHash String    @unique
+  userAgent        String?
+  ipAddress        String?
+  expiresAt        DateTime
+  revokedAt        DateTime?
+  createdAt        DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@map("user_profiles")
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
 }
 
-model UserSession {
-  id               String   @id @default(uuid())
-  userId           String   @map("user_id")
-  familyId         String   @map("family_id")
-  refreshTokenHash String   @map("refresh_token_hash")
-  deviceName       String?  @map("device_name")
-  deviceHash       String?  @map("device_hash")
-  ipHash           String?  @map("ip_hash")
-  userAgent        String?  @map("user_agent")
-  isRevoked        Boolean  @default(false) @map("is_revoked")
-  revokedReason    String?  @map("revoked_reason")
-  expiresAt        DateTime @map("expires_at")
-  lastUsedAt       DateTime @default(now()) @map("last_used_at")
-  createdAt        DateTime @default(now()) @map("created_at")
-
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-
-  @@index([userId, isRevoked])
-  @@index([familyId])
-  @@map("user_sessions")
-}
+// =========================
+// INSTAGRAM PROFILES (MAX 3 PER USER)
+// =========================
 
 model InstagramAccount {
-  id                    String                      @id @default(uuid())
-  userId                String                      @map("user_id")
-  username              String
-  displayName           String                      @map("display_name")
+  id                    String                 @id @default(uuid())
+  userId                String
+  username              String                 @unique
+  profileUrl            String
+  displayName           String?
   bio                   String?
-  category              String
-  region                String?
-  language              String?                     @default("en")
-  profileImageUrl       String?                     @map("profile_image_url")
-  isPrimary             Boolean                     @default(false) @map("is_primary")
-  optedInForDiscovery   Boolean                     @default(true) @map("opted_in_for_discovery")
-  verificationStatus    InstagramVerificationStatus @default(PENDING_VERIFICATION) @map("verification_status")
-  verificationMethod    InstagramVerificationMethod @default(MANUAL_BIO_CODE) @map("verification_method")
-  verificationCode      String?                     @map("verification_code")
-  verificationRequestedAt DateTime?                 @map("verification_requested_at")
-  verifiedAt            DateTime?                   @map("verified_at")
-  rejectionReason       String?                     @map("rejection_reason")
-  followersCount        Int?                        @map("followers_count")
-  followersVerified     Boolean                     @default(false) @map("followers_verified")
-  followersLastSyncedAt DateTime?                   @map("followers_last_synced_at")
-  followerBaselineCount Int?                        @map("follower_baseline_count")
-  metaUserId            String?                     @map("meta_user_id")
-  metaTokenEncrypted    String?                     @map("meta_token_encrypted")
-  status                InstagramAccountStatus      @default(ACTIVE)
-  messurgeScore         Float                       @default(50.0) @map("messurge_score")
-  scoreBreakdown        Json?                       @map("score_breakdown")
-  lastScoredAt          DateTime?                   @map("last_scored_at")
-  deletedAt             DateTime?                   @map("deleted_at")
-  createdAt             DateTime                    @default(now()) @map("created_at")
-  updatedAt             DateTime                    @updatedAt @map("updated_at")
+  category              String?
+  profileImageUrl       String?
+  verificationCode      String?
+  isVerified            Boolean                @default(false)
+  verifiedAt            DateTime?
+  isOptedIn             Boolean                @default(false)
+  verifiedFollowerCount Int?
+  followerSyncedAt      DateTime?
+  messurgeScore         Float                  @default(0)
+  status                InstagramAccountStatus @default(ACTIVE)
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
 
-  user               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
-  discoveryProfile   DiscoveryProfile?
-  campaigns          Campaign[]
-  walletTransactions WalletTransaction[]
-  rewardEvents       RewardEvent[]
+  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  campaigns       Campaign[]
+  discoveryEvents DiscoveryEvent[]
 
-  @@index([userId, deletedAt])
-  @@index([username])
-  @@index([status, verificationStatus, optedInForDiscovery])
-  @@map("instagram_accounts")
+  @@index([userId, status])
+  @@index([isOptedIn, status, messurgeScore])
 }
 
+// =========================
+// SHARED WALLET & IMMUTABLE LEDGER
+// =========================
+
 model WalletAccount {
-  id               String   @id @default(uuid())
-  userId           String   @unique @map("user_id")
-  availableBalance Int      @default(0) @map("available_balance")
-  pendingBalance   Int      @default(0) @map("pending_balance")
-  totalEarned      Int      @default(0) @map("total_earned")
-  totalSpent       Int      @default(0) @map("total_spent")
-  version          Int      @default(1)
-  createdAt        DateTime @default(now()) @map("created_at")
-  updatedAt        DateTime @updatedAt @map("updated_at")
+  id          String   @id @default(uuid())
+  userId      String   @unique
+  balance     Int      @default(0)
+  totalEarned Int      @default(0)
+  totalSpent  Int      @default(0)
+  updatedAt   DateTime @updatedAt
 
   user         User                @relation(fields: [userId], references: [id], onDelete: Cascade)
   transactions WalletTransaction[]
-
-  @@map("wallet_accounts")
 }
 
 model WalletTransaction {
-  id                    String                  @id @default(uuid())
-  walletId              String                  @map("wallet_id")
-  userId                String                  @map("user_id")
-  amount                Int
-  balanceBefore         Int                     @map("balance_before")
-  balanceAfter          Int                     @map("balance_after")
-  transactionType       WalletTransactionType   @map("transaction_type")
-  source                String
-  instagramAccountId    String?                 @map("instagram_account_id")
-  campaignId            String?                 @map("campaign_id")
-  paymentId             String?                 @map("payment_id")
-  rewardEventId         String?                 @map("reward_event_id")
-  referralId            String?                 @map("referral_id")
-  reversedTransactionId String?                 @map("reversed_transaction_id")
-  status                WalletTransactionStatus @default(COMPLETED)
-  idempotencyKey        String                  @unique @map("idempotency_key")
-  auditInfo             Json                    @default("{}") @map("audit_info")
-  expiresAt             DateTime?               @map("expires_at")
-  createdAt             DateTime                @default(now()) @map("created_at")
+  id               String                  @id @default(uuid())
+  walletId         String
+  userId           String
+  type             WalletTransactionType
+  status           WalletTransactionStatus @default(COMPLETED)
+  amount           Int
+  balanceAfter     Int
+  idempotencyKey   String                  @unique
+  referenceType    String?
+  referenceId      String?
+  description      String
+  createdByAdminId String?
+  createdAt        DateTime                @default(now())
 
-  wallet           WalletAccount     @relation(fields: [walletId], references: [id], onDelete: Restrict)
-  user             User              @relation(fields: [userId], references: [id], onDelete: Restrict)
-  instagramAccount InstagramAccount? @relation(fields: [instagramAccountId], references: [id], onDelete: SetNull)
-  campaign         Campaign?         @relation(fields: [campaignId], references: [id], onDelete: SetNull)
-  payment          Payment?          @relation(fields: [paymentId], references: [id], onDelete: SetNull)
+  wallet WalletAccount @relation(fields: [walletId], references: [id], onDelete: Cascade)
+  user   User          @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, createdAt])
   @@index([walletId, createdAt])
-  @@index([instagramAccountId])
-  @@map("wallet_transactions")
 }
 
 model RewardRule {
-  id                          String             @id @default(uuid())
-  key                         String             @unique
-  name                        String
-  description                 String
-  activityType                RewardActivityType @map("activity_type")
-  pointsAmount                Int                @map("points_amount")
-  dailyCap                    Int                @map("daily_cap")
-  weeklyCap                   Int                @map("weekly_cap")
-  maxPerAccount               Int?               @map("max_per_account")
-  minDurationSeconds          Int                @default(5) @map("min_duration_seconds")
-  expirationDays              Int?               @map("expiration_days")
-  suspiciousVelocityThreshold Int                @default(25) @map("suspicious_velocity_threshold")
-  isActive                    Boolean            @default(true) @map("is_active")
-  createdAt                   DateTime           @default(now()) @map("created_at")
-  updatedAt                   DateTime           @updatedAt @map("updated_at")
-
-  events RewardEvent[]
-
-  @@map("reward_rules")
+  id              String   @id @default(uuid())
+  key             String   @unique
+  name            String
+  description     String?
+  pointsAmount    Int
+  dailyCap        Int      @default(100)
+  cooldownSeconds Int      @default(30)
+  isActive        Boolean  @default(true)
+  updatedAt       DateTime @updatedAt
 }
 
-model RewardEvent {
-  id                       String            @id @default(uuid())
-  userId                   String            @map("user_id")
-  ruleId                   String            @map("rule_id")
-  instagramAccountId       String?           @map("instagram_account_id")
-  targetDiscoveryProfileId String?           @map("target_discovery_profile_id")
-  discoverySessionId       String?           @unique @map("discovery_session_id")
-  pointsAwarded            Int               @map("points_awarded")
-  status                   RewardEventStatus @default(GRANTED)
-  idempotencyKey           String            @unique @map("idempotency_key")
-  deviceHash               String?           @map("device_hash")
-  ipHash                   String?           @map("ip_hash")
-  verificationMetadata     Json              @default("{}") @map("verification_metadata")
-  fraudFlagReason          String?           @map("fraud_flag_reason")
-  expiresAt                DateTime?         @map("expires_at")
-  createdAt                DateTime          @default(now()) @map("created_at")
+// =========================
+// DISCOVERY & ANALYTICS EVENTS
+// =========================
 
-  user             User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  rule             RewardRule        @relation(fields: [ruleId], references: [id], onDelete: Restrict)
-  instagramAccount InstagramAccount? @relation(fields: [instagramAccountId], references: [id], onDelete: SetNull)
-
-  @@index([userId, createdAt])
-  @@index([ruleId, createdAt])
-  @@index([status])
-  @@map("reward_events")
-}
-
-model DiscoveryProfile {
-  id                    String    @id @default(uuid())
-  instagramAccountId    String    @unique @map("instagram_account_id")
-  username              String
-  displayName           String    @map("display_name")
-  bio                   String?
-  profileImageUrl       String?   @map("profile_image_url")
-  category              String
-  region                String?
-  language              String?   @default("en")
-  followersCount        Int?      @map("followers_count")
-  followersVerified     Boolean   @default(false) @map("followers_verified")
-  followersLastSyncedAt DateTime? @map("followers_last_synced_at")
-  messurgeScore         Float     @default(50.0) @map("messurge_score")
-  scoreBreakdown        Json      @default("{}") @map("score_breakdown")
-  isEligible            Boolean   @default(true) @map("is_eligible")
-  optedIn               Boolean   @default(true) @map("opted_in")
-  totalImpressions      Int       @default(0) @map("total_impressions")
-  totalUniqueVisits     Int       @default(0) @map("total_unique_visits")
-  totalLinkOpens        Int       @default(0) @map("total_link_opens")
-  totalSaves            Int       @default(0) @map("total_saves")
-  totalSkips            Int       @default(0) @map("total_skips")
-  totalReports          Int       @default(0) @map("total_reports")
-  lastActiveAt          DateTime  @default(now()) @map("last_active_at")
-  createdAt             DateTime  @default(now()) @map("created_at")
-  updatedAt             DateTime  @updatedAt @map("updated_at")
-
-  instagramAccount InstagramAccount      @relation(fields: [instagramAccountId], references: [id], onDelete: Cascade)
-  sessions         DiscoverySession[]
-  impressions      DiscoveryImpression[]
-  visits           ProfileVisit[]
-  saves            SavedProfile[]
-  reports          Report[]
-
-  @@index([isEligible, optedIn, category])
-  @@index([messurgeScore(sort: Desc)])
-  @@index([region])
-  @@map("discovery_profiles")
-}
-
-model DiscoverySession {
-  id                 String    @id @default(uuid())
-  viewerUserId       String    @map("viewer_user_id")
-  discoveryProfileId String    @map("discovery_profile_id")
-  campaignId         String?   @map("campaign_id")
-  sessionToken       String    @unique @map("session_token")
-  startedAt          DateTime  @default(now()) @map("started_at")
-  completedAt        DateTime? @map("completed_at")
-  rewardClaimed      Boolean   @default(false) @map("reward_claimed")
-  ipHash             String?   @map("ip_hash")
-  deviceHash         String?   @map("device_hash")
+model DiscoveryEvent {
+  id                 String             @id @default(uuid())
+  viewerUserId       String
+  instagramAccountId String
+  campaignId         String?
+  eventType          DiscoveryEventType
+  isUnique           Boolean            @default(false)
+  rewardGranted      Boolean            @default(false)
+  ipHash             String?
+  createdAt          DateTime           @default(now())
 
   viewer           User             @relation(fields: [viewerUserId], references: [id], onDelete: Cascade)
-  discoveryProfile DiscoveryProfile @relation(fields: [discoveryProfileId], references: [id], onDelete: Cascade)
-
-  @@index([viewerUserId, discoveryProfileId])
-  @@map("discovery_sessions")
-}
-
-model DiscoveryImpression {
-  id                 String   @id @default(uuid())
-  viewerUserId       String   @map("viewer_user_id")
-  discoveryProfileId String   @map("discovery_profile_id")
-  campaignId         String?  @map("campaign_id")
-  isPromoted         Boolean  @default(false) @map("is_promoted")
-  rankingScore       Float    @map("ranking_score")
-  position           Int      @default(0)
-  ipHash             String?  @map("ip_hash")
-  deviceHash         String?  @map("device_hash")
-  createdAt          DateTime @default(now()) @map("created_at")
-
-  viewer           User             @relation(fields: [viewerUserId], references: [id], onDelete: Cascade)
-  discoveryProfile DiscoveryProfile @relation(fields: [discoveryProfileId], references: [id], onDelete: Cascade)
+  instagramAccount InstagramAccount @relation(fields: [instagramAccountId], references: [id], onDelete: Cascade)
   campaign         Campaign?        @relation(fields: [campaignId], references: [id], onDelete: SetNull)
 
-  @@index([viewerUserId, discoveryProfileId, createdAt])
-  @@index([campaignId, createdAt])
-  @@map("discovery_impressions")
+  @@index([instagramAccountId, eventType, createdAt])
+  @@index([campaignId, eventType])
+  @@index([viewerUserId, instagramAccountId, eventType])
 }
 
-model ProfileVisit {
-  id                 String   @id @default(uuid())
-  viewerUserId       String   @map("viewer_user_id")
-  discoveryProfileId String   @map("discovery_profile_id")
-  campaignId         String?  @map("campaign_id")
-  visitType          String   @map("visit_type") // CARD_EXPAND | IG_LINK_OPEN
-  isUniqueVisitor    Boolean  @default(true) @map("is_unique_visitor")
-  ipHash             String?  @map("ip_hash")
-  deviceHash         String?  @map("device_hash")
-  createdAt          DateTime @default(now()) @map("created_at")
+// =========================
+// PACKAGES, CAMPAIGNS & MANUAL PAYMENTS
+// =========================
 
-  viewer           User             @relation(fields: [viewerUserId], references: [id], onDelete: Cascade)
-  discoveryProfile DiscoveryProfile @relation(fields: [discoveryProfileId], references: [id], onDelete: Cascade)
-  campaign         Campaign?        @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+model PromotionalPackage {
+  id                  String   @id @default(uuid())
+  name                String
+  description         String?
+  priceMinor          Int
+  currency            String   @default("INR")
+  pointsCost          Int?
+  durationHours       Int
+  impressionAllowance Int
+  eligibilityRules    Json?
+  isActive            Boolean  @default(true)
+  displayOrder        Int      @default(0)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
 
-  @@index([viewerUserId, discoveryProfileId, visitType])
-  @@index([campaignId, createdAt])
-  @@map("profile_visits")
-}
+  campaigns     Campaign[]
+  paymentOrders PaymentOrder[]
 
-model SavedProfile {
-  id                 String   @id @default(uuid())
-  userId             String   @map("user_id")
-  discoveryProfileId String   @map("discovery_profile_id")
-  createdAt          DateTime @default(now()) @map("created_at")
-
-  user             User             @relation(fields: [userId], references: [id], onDelete: Cascade)
-  discoveryProfile DiscoveryProfile @relation(fields: [discoveryProfileId], references: [id], onDelete: Cascade)
-
-  @@unique([userId, discoveryProfileId])
-  @@map("saved_profiles")
-}
-
-model CampaignPackage {
-  id             String   @id @default(uuid())
-  slug           String   @unique
-  name           String
-  description    String
-  priceInrPaise  Int      @map("price_inr_paise")
-  pointsCost     Int?     @map("points_cost")
-  durationDays   Int      @map("duration_days")
-  maxImpressions Int      @map("max_impressions")
-  priorityWeight Int      @default(1) @map("priority_weight")
-  isCustom       Boolean  @default(false) @map("is_custom")
-  isActive       Boolean  @default(true) @map("is_active")
-  createdAt      DateTime @default(now()) @map("created_at")
-  updatedAt      DateTime @updatedAt @map("updated_at")
-
-  campaigns Campaign[]
-  payments  Payment[]
-
-  @@index([isActive, priceInrPaise])
-  @@map("campaign_packages")
+  @@index([isActive, displayOrder])
 }
 
 model Campaign {
-  id                    String         @id @default(uuid())
-  userId                String         @map("user_id")
-  instagramAccountId    String         @map("instagram_account_id")
-  packageId             String         @map("package_id")
-  name                  String
-  status                CampaignStatus @default(PENDING)
-  fundingSource         FundingSource  @map("funding_source")
-  pointsSpent           Int            @default(0) @map("points_spent")
-  amountPaidPaise       Int            @default(0) @map("amount_paid_paise")
-  maxImpressions        Int            @map("max_impressions")
-  impressionsDelivered  Int            @default(0) @map("impressions_delivered")
-  uniqueVisitsCount     Int            @default(0) @map("unique_visits_count")
-  linkOpensCount        Int            @default(0) @map("link_opens_count")
-  priorityWeight        Int            @default(1) @map("priority_weight")
-  frequencyCapHours     Int            @default(24) @map("frequency_cap_hours")
-  targetCategories      String[]       @default([]) @map("target_categories")
-  targetRegions         String[]       @default([]) @map("target_regions")
-  startsAt              DateTime?      @map("starts_at")
-  expiresAt             DateTime?      @map("expires_at")
-  completedAt           DateTime?      @map("completed_at")
-  lastDeliveredAt       DateTime?      @map("last_delivered_at")
-  extensionGrantedHours Int            @default(0) @map("extension_granted_hours")
-  createdAt             DateTime       @default(now()) @map("created_at")
-  updatedAt             DateTime       @updatedAt @map("updated_at")
+  id                   String                @id @default(uuid())
+  userId               String
+  instagramAccountId   String
+  packageId            String?
+  fundingSource        CampaignFundingSource
+  status               CampaignStatus        @default(CREATED)
+  impressionAllowance  Int
+  impressionsDelivered Int                   @default(0)
+  uniqueVisits         Int                   @default(0)
+  linkOpens            Int                   @default(0)
+  pointsSpent          Int                   @default(0)
+  durationHours        Int
+  startsAt             DateTime?
+  endsAt               DateTime?
+  activatedAt          DateTime?
+  completedAt          DateTime?
+  rejectionReason      String?
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime              @updatedAt
 
-  user               User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
-  instagramAccount   InstagramAccount      @relation(fields: [instagramAccountId], references: [id], onDelete: Restrict)
-  package            CampaignPackage       @relation(fields: [packageId], references: [id], onDelete: Restrict)
-  events             CampaignEvent[]
-  impressions        DiscoveryImpression[]
-  visits             ProfileVisit[]
-  payment            Payment?
-  walletTransactions WalletTransaction[]
+  user             User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  instagramAccount InstagramAccount    @relation(fields: [instagramAccountId], references: [id], onDelete: Cascade)
+  package          PromotionalPackage? @relation(fields: [packageId], references: [id], onDelete: SetNull)
+  paymentOrder     PaymentOrder?
+  discoveryEvents  DiscoveryEvent[]
 
-  @@index([userId, status])
-  @@index([status, expiresAt])
-  @@index([instagramAccountId])
-  @@map("campaigns")
+  @@index([status, endsAt])
+  @@index([userId, createdAt])
+  @@index([instagramAccountId, status])
 }
 
-model CampaignEvent {
-  id         String   @id @default(uuid())
-  campaignId String   @map("campaign_id")
-  eventType  String   @map("event_type")
-  actorType  String   @map("actor_type")
-  actorId    String?  @map("actor_id")
-  metadata   Json     @default("{}")
-  createdAt  DateTime @default(now()) @map("created_at")
+model PaymentOrder {
+  id                  String        @id @default(uuid())
+  orderCode           String        @unique
+  userId              String
+  campaignId          String        @unique
+  packageId           String
+  expectedAmountMinor Int
+  currency            String        @default("INR")
+  paymentMethod       String        @default("MANUAL_UPI")
+  status              PaymentStatus @default(CREATED)
+  utrReference        String?       @unique
+  submittedAt         DateTime?
+  reviewedByAdminId   String?
+  reviewedAt          DateTime?
+  reviewReason        String?
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
 
-  campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  user            User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  campaign        Campaign           @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  package         PromotionalPackage @relation(fields: [packageId], references: [id])
+  reviewedByAdmin User?              @relation("PaymentReviewer", fields: [reviewedByAdminId], references: [id])
 
-  @@index([campaignId, createdAt])
-  @@map("campaign_events")
-}
-
-model Payment {
-  id                     String         @id @default(uuid())
-  orderCode              String         @unique @map("order_code")
-  userId                 String         @map("user_id")
-  campaignId             String?        @unique @map("campaign_id")
-  packageId              String?        @map("package_id")
-  subscriptionPlanId     String?        @map("subscription_plan_id")
-  purpose                PaymentPurpose
-  amountPaise            Int            @map("amount_paise")
-  currency               String         @default("INR")
-  paymentMethod          PaymentMethod  @map("payment_method")
-  providerName           String         @map("provider_name")
-  providerOrderId        String?        @map("provider_order_id")
-  providerPaymentId      String?        @map("provider_payment_id")
-  upiTransactionRef      String?        @unique @map("upi_transaction_ref")
-  customerSubmissionNote String?        @map("customer_submission_note")
-  status                 PaymentStatus  @default(CREATED)
-  pointsToCredit         Int            @default(0) @map("points_to_credit")
-  idempotencyKey         String         @unique @map("idempotency_key")
-  verifiedAt             DateTime?      @map("verified_at")
-  refundedAt             DateTime?      @map("refunded_at")
-  failureReason          String?        @map("failure_reason")
-  metadata               Json           @default("{}")
-  createdAt              DateTime       @default(now()) @map("created_at")
-  updatedAt              DateTime       @updatedAt @map("updated_at")
-
-  user               User                  @relation(fields: [userId], references: [id], onDelete: Restrict)
-  campaign           Campaign?             @relation(fields: [campaignId], references: [id], onDelete: SetNull)
-  package            CampaignPackage?      @relation(fields: [packageId], references: [id], onDelete: SetNull)
-  subscriptionPlan   SubscriptionPlan?     @relation(fields: [subscriptionPlanId], references: [id], onDelete: SetNull)
-  verifications      PaymentVerification[]
-  walletTransactions WalletTransaction[]
-  subscriptions      Subscription[]
-
-  @@index([userId, status, createdAt])
   @@index([status, createdAt])
-  @@map("payments")
+  @@index([userId, createdAt])
 }
 
-model PaymentVerification {
-  id                String               @id @default(uuid())
-  paymentId         String               @map("payment_id")
-  submittedByUserId String               @map("submitted_by_user_id")
-  upiTransactionRef String               @map("upi_transaction_ref")
-  customerNote      String?              @map("customer_note")
-  reviewedByAdminId String?              @map("reviewed_by_admin_id")
-  decision          VerificationDecision @default(PENDING)
-  adminNotes        String?              @map("admin_notes")
-  gpayRecordRef     String?              @map("gpay_record_ref")
-  createdAt         DateTime             @default(now()) @map("created_at")
-  reviewedAt        DateTime?            @map("reviewed_at")
-
-  payment         Payment    @relation(fields: [paymentId], references: [id], onDelete: Cascade)
-  submittedByUser User       @relation(fields: [submittedByUserId], references: [id], onDelete: Restrict)
-  reviewedByAdmin AdminUser? @relation(fields: [reviewedByAdminId], references: [id], onDelete: SetNull)
-
-  @@index([paymentId, decision])
-  @@index([decision, createdAt])
-  @@map("payment_verifications")
-}
-
-model PaymentWebhook {
-  id              String    @id @default(uuid())
-  providerName    String    @map("provider_name")
-  externalEventId String    @unique @map("external_event_id")
-  eventType       String    @map("event_type")
-  signatureValid  Boolean   @map("signature_valid")
-  payload         Json
-  processed       Boolean   @default(false)
-  processingError String?   @map("processing_error")
-  receivedAt      DateTime  @default(now()) @map("received_at")
-  processedAt     DateTime? @map("processed_at")
-
-  @@index([providerName, receivedAt])
-  @@map("payment_webhooks")
-}
+// =========================
+// REFERRALS, NOTIFICATIONS & SUPPORT
+// =========================
 
 model Referral {
-  id               String         @id @default(uuid())
-  referrerUserId   String         @map("referrer_user_id")
-  referredUserId   String         @unique @map("referred_user_id")
-  referralCodeUsed String         @map("referral_code_used")
-  status           ReferralStatus @default(PENDING)
-  rewardPoints     Int            @default(0) @map("reward_points")
-  deviceHash       String?        @map("device_hash")
-  ipHash           String?        @map("ip_hash")
-  fraudReason      String?        @map("fraud_reason")
-  rewardedAt       DateTime?      @map("rewarded_at")
-  reversedAt       DateTime?      @map("reversed_at")
-  createdAt        DateTime       @default(now()) @map("created_at")
+  id                String         @id @default(uuid())
+  referrerUserId    String
+  referredUserId    String         @unique
+  status            ReferralStatus @default(PENDING)
+  qualificationNote String?
+  rewardedAt        DateTime?
+  createdAt         DateTime       @default(now())
 
-  referrer User @relation("ReferralsSent", fields: [referrerUserId], references: [id], onDelete: Cascade)
-  referred User @relation("ReferralReceived", fields: [referredUserId], references: [id], onDelete: Cascade)
+  referrer User @relation("ReferrerRelation", fields: [referrerUserId], references: [id], onDelete: Cascade)
+  referred User @relation("ReferredRelation", fields: [referredUserId], references: [id], onDelete: Cascade)
 
   @@index([referrerUserId, status])
-  @@map("referrals")
-}
-
-model SubscriptionPlan {
-  id                  String   @id @default(uuid())
-  slug                String   @unique
-  name                String
-  description         String
-  priceInrPaise       Int      @map("price_inr_paise")
-  durationDays        Int      @map("duration_days")
-  dailyDiscoveryLimit Int      @default(100) @map("daily_discovery_limit")
-  maxLinkedIgAccounts Int      @default(5) @map("max_linked_ig_accounts")
-  advancedAnalytics   Boolean  @default(true) @map("advanced_analytics")
-  prioritySupport     Boolean  @default(true) @map("priority_support")
-  isActive            Boolean  @default(true) @map("is_active")
-  createdAt           DateTime @default(now()) @map("created_at")
-  updatedAt           DateTime @updatedAt @map("updated_at")
-
-  subscriptions Subscription[]
-  payments      Payment[]
-
-  @@map("subscription_plans")
-}
-
-model Subscription {
-  id        String             @id @default(uuid())
-  userId    String             @map("user_id")
-  planId    String             @map("plan_id")
-  paymentId String?            @map("payment_id")
-  status    SubscriptionStatus @default(PENDING)
-  startsAt  DateTime?          @map("starts_at")
-  expiresAt DateTime?          @map("expires_at")
-  createdAt DateTime           @default(now()) @map("created_at")
-  updatedAt DateTime           @updatedAt @map("updated_at")
-
-  user    User             @relation(fields: [userId], references: [id], onDelete: Cascade)
-  plan    SubscriptionPlan @relation(fields: [planId], references: [id], onDelete: Restrict)
-  payment Payment?         @relation(fields: [paymentId], references: [id], onDelete: SetNull)
-
-  @@index([userId, status])
-  @@map("subscriptions")
 }
 
 model Notification {
-  id        String           @id @default(uuid())
-  userId    String           @map("user_id")
-  type      NotificationType
+  id        String               @id @default(uuid())
+  userId    String
+  category  NotificationCategory
   title     String
   body      String
-  data      Json             @default("{}")
-  isRead    Boolean          @default(false) @map("is_read")
-  pushSent  Boolean          @default(false) @map("push_sent")
-  createdAt DateTime         @default(now()) @map("created_at")
+  isRead    Boolean              @default(false)
+  metadata  Json?
+  createdAt DateTime             @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, isRead, createdAt])
-  @@map("notifications")
-}
-
-model DeviceToken {
-  id        String   @id @default(uuid())
-  userId    String   @map("user_id")
-  token     String   @unique
-  platform  String   @default("ANDROID")
-  isActive  Boolean  @default(true) @map("is_active")
-  createdAt DateTime @default(now()) @map("created_at")
-  updatedAt DateTime @updatedAt @map("updated_at")
-
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-
-  @@index([userId, isActive])
-  @@map("device_tokens")
 }
 
 model SupportTicket {
-  id              String         @id @default(uuid())
-  userId          String         @map("user_id")
-  subject         String
+  id              String              @id @default(uuid())
+  userId          String
   category        String
-  status          TicketStatus   @default(OPEN)
-  priority        TicketPriority @default(MEDIUM)
-  assignedAdminId String?        @map("assigned_admin_id")
-  createdAt       DateTime       @default(now()) @map("created_at")
-  updatedAt       DateTime       @updatedAt @map("updated_at")
+  subject         String
+  status          SupportTicketStatus @default(OPEN)
+  assignedAdminId String?
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
 
-  user          User             @relation(fields: [userId], references: [id], onDelete: Cascade)
-  assignedAdmin AdminUser?       @relation(fields: [assignedAdminId], references: [id], onDelete: SetNull)
+  user          User             @relation("TicketOwner", fields: [userId], references: [id], onDelete: Cascade)
+  assignedAdmin User?            @relation("TicketAssignee", fields: [assignedAdminId], references: [id])
   messages      SupportMessage[]
 
   @@index([userId, status])
-  @@index([status, createdAt])
-  @@map("support_tickets")
+  @@index([status, updatedAt])
 }
 
 model SupportMessage {
-  id         String   @id @default(uuid())
-  ticketId   String   @map("ticket_id")
-  senderType String   @map("sender_type") // USER | ADMIN
-  senderId   String   @map("sender_id")
-  message    String
-  createdAt  DateTime @default(now()) @map("created_at")
+  id           String   @id @default(uuid())
+  ticketId     String
+  senderUserId String
+  isStaffReply Boolean  @default(false)
+  body         String
+  createdAt    DateTime @default(now())
 
   ticket SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  sender User          @relation(fields: [senderUserId], references: [id], onDelete: Cascade)
 
   @@index([ticketId, createdAt])
-  @@map("support_messages")
 }
 
-model Report {
-  id                 String       @id @default(uuid())
-  reporterUserId     String       @map("reporter_user_id")
-  discoveryProfileId String       @map("discovery_profile_id")
-  reason             ReportReason
-  details            String?
-  status             ReportStatus @default(OPEN)
-  reviewedByAdminId  String?      @map("reviewed_by_admin_id")
-  resolutionNote     String?      @map("resolution_note")
-  createdAt          DateTime     @default(now()) @map("created_at")
-  updatedAt          DateTime     @updatedAt @map("updated_at")
-
-  reporter         User             @relation(fields: [reporterUserId], references: [id], onDelete: Cascade)
-  discoveryProfile DiscoveryProfile @relation(fields: [discoveryProfileId], references: [id], onDelete: Cascade)
-  reviewedByAdmin  AdminUser?       @relation(fields: [reviewedByAdminId], references: [id], onDelete: SetNull)
-
-  @@index([status, createdAt])
-  @@index([discoveryProfileId])
-  @@map("reports")
-}
-
-model AdminRole {
-  id          String        @id @default(uuid())
-  name        AdminRoleName @unique
-  description String
-  createdAt   DateTime      @default(now()) @map("created_at")
-
-  permissions AdminPermission[]
-  users       AdminUser[]
-
-  @@map("admin_roles")
-}
-
-model AdminPermission {
-  id         String   @id @default(uuid())
-  roleId     String   @map("role_id")
-  permission String
-  createdAt  DateTime @default(now()) @map("created_at")
-
-  role AdminRole @relation(fields: [roleId], references: [id], onDelete: Cascade)
-
-  @@unique([roleId, permission])
-  @@map("admin_permissions")
-}
-
-model AdminUser {
-  id                 String    @id @default(uuid())
-  email              String    @unique
-  name               String
-  passwordHash       String    @map("password_hash")
-  roleId             String    @map("role_id")
-  mfaEnabled         Boolean   @default(false) @map("mfa_enabled")
-  mfaSecretEncrypted String?   @map("mfa_secret_encrypted")
-  isActive           Boolean   @default(true) @map("is_active")
-  lastLoginAt        DateTime? @map("last_login_at")
-  createdAt          DateTime  @default(now()) @map("created_at")
-  updatedAt          DateTime  @updatedAt @map("updated_at")
-
-  role                 AdminRole             @relation(fields: [roleId], references: [id], onDelete: Restrict)
-  sessions             AdminSession[]
-  paymentVerifications PaymentVerification[]
-  assignedTickets      SupportTicket[]
-  reviewedReports      Report[]
-  auditLogs            AuditLog[]
-
-  @@map("admin_users")
-}
-
-model AdminSession {
-  id               String   @id @default(uuid())
-  adminUserId      String   @map("admin_user_id")
-  refreshTokenHash String   @map("refresh_token_hash")
-  ipHash           String?  @map("ip_hash")
-  userAgent        String?  @map("user_agent")
-  isRevoked        Boolean  @default(false) @map("is_revoked")
-  expiresAt        DateTime @map("expires_at")
-  createdAt        DateTime @default(now()) @map("created_at")
-
-  adminUser AdminUser @relation(fields: [adminUserId], references: [id], onDelete: Cascade)
-
-  @@index([adminUserId, isRevoked])
-  @@map("admin_sessions")
-}
+// =========================
+// AUDIT LOGS & SYSTEM SETTINGS
+// =========================
 
 model AuditLog {
-  id            String   @id @default(uuid())
-  actorType     String   @map("actor_type") // ADMIN | USER | SYSTEM
-  actorId       String?  @map("actor_id")
-  adminUserId   String?  @map("admin_user_id")
-  action        String
-  resourceType  String   @map("resource_type")
-  resourceId    String?  @map("resource_id")
-  previousState Json?    @map("previous_state")
-  newState      Json?    @map("new_state")
-  ipHash        String?  @map("ip_hash")
-  userAgent     String?  @map("user_agent")
-  createdAt     DateTime @default(now()) @map("created_at")
+  id          String   @id @default(uuid())
+  actorUserId String
+  actorRole   UserRole
+  action      String
+  targetType  String
+  targetId    String
+  reason      String?
+  metadata    Json?
+  ipAddress   String?
+  createdAt   DateTime @default(now())
 
-  adminUser AdminUser? @relation(fields: [adminUserId], references: [id], onDelete: SetNull)
+  actor User @relation(fields: [actorUserId], references: [id], onDelete: Cascade)
 
-  @@index([actorType, actorId, createdAt])
-  @@index([resourceType, resourceId])
-  @@index([createdAt])
-  @@map("audit_logs")
+  @@index([actorUserId, createdAt])
+  @@index([targetType, targetId])
 }
 
 model SystemSetting {
   key              String   @id
   value            Json
-  isSecret         Boolean  @default(false) @map("is_secret")
-  description      String
-  updatedByAdminId String?  @map("updated_by_admin_id")
-  updatedAt        DateTime @updatedAt @map("updated_at")
-
-  @@map("system_settings")
-}
-
-model RankingConfig {
-  id                        String   @id @default(uuid())
-  name                      String   @unique
-  isActive                  Boolean  @default(true) @map("is_active")
-  weightProfileCompleteness Float    @default(0.20) @map("weight_profile_completeness")
-  weightGenuineVisits       Float    @default(0.25) @map("weight_genuine_visits")
-  weightViewerRelevance     Float    @default(0.20) @map("weight_viewer_relevance")
-  weightRecentActivity      Float    @default(0.15) @map("weight_recent_activity")
-  weightQualityCompliance   Float    @default(0.15) @map("weight_quality_compliance")
-  weightCampaignEligibility Float    @default(0.05) @map("weight_campaign_eligibility")
-  promotedSlotRatio         Float    @default(0.35) @map("promoted_slot_ratio")
-  defaultFrequencyCapHours  Int      @default(24) @map("default_frequency_cap_hours")
-  minDiscoveryDurationSec   Int      @default(5) @map("min_discovery_duration_sec")
-  updatedByAdminId          String?  @map("updated_by_admin_id")
-  updatedAt                 DateTime @updatedAt @map("updated_at")
-
-  @@map("ranking_configs")
+  description      String?
+  updatedByAdminId String?
+  updatedAt        DateTime @updatedAt
 }

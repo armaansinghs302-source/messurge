@@ -1,55 +1,65 @@
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
+
 export class AppError extends Error {
   public readonly statusCode: number;
   public readonly code: string;
-  public readonly details?: unknown;
+  public readonly details?: Record<string, unknown>;
+  public readonly isOperational: boolean;
 
-  constructor(statusCode: number, code: string, message: string, details?: unknown) {
+  constructor(
+    statusCode: number,
+    code: string,
+    message: string,
+    details?: Record<string, unknown>
+  ) {
     super(message);
+    this.name = 'AppError';
     this.statusCode = statusCode;
     this.code = code;
     this.details = details;
+    this.isOperational = true;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 
-export class BadRequestError extends AppError {
-  constructor(message: string, code = 'BAD_REQUEST', details?: unknown) {
-    super(400, code, message, details);
-  }
-}
+export const Errors = {
+  badRequest: (
+    message = 'Invalid request payload',
+    code = 'BAD_REQUEST',
+    details?: Record<string, unknown>
+  ) => new AppError(400, code, message, details),
 
-export class UnauthorizedError extends AppError {
-  constructor(message = 'Authentication required', code = 'UNAUTHORIZED') {
-    super(401, code, message);
-  }
-}
+  unauthorized: (message = 'Authentication required', code = 'UNAUTHORIZED') =>
+    new AppError(401, code, message),
 
-export class ForbiddenError extends AppError {
-  constructor(message = 'Access denied', code = 'FORBIDDEN') {
-    super(403, code, message);
-  }
-}
+  forbidden: (message = 'You do not have permission to perform this action', code = 'FORBIDDEN') =>
+    new AppError(403, code, message),
 
-export class NotFoundError extends AppError {
-  constructor(message = 'Resource not found', code = 'NOT_FOUND') {
-    super(404, code, message);
-  }
-}
+  notFound: (message = 'Requested resource was not found', code = 'NOT_FOUND') =>
+    new AppError(404, code, message),
 
-export class ConflictError extends AppError {
-  constructor(message: string, code = 'CONFLICT') {
-    super(409, code, message);
-  }
-}
+  conflict: (message = 'Resource conflict', code = 'CONFLICT') =>
+    new AppError(409, code, message),
 
-export class TooManyRequestsError extends AppError {
-  constructor(message = 'Too many requests, please try again later', code = 'RATE_LIMITED') {
-    super(429, code, message);
-  }
-}
+  tooManyRequests: (
+    message = 'Too many requests, please try again later',
+    retryAfterSeconds?: number
+  ) =>
+    new AppError(
+      429,
+      'RATE_LIMIT_EXCEEDED',
+      message,
+      retryAfterSeconds ? { retryAfterSeconds } : undefined
+    ),
 
-export class ServiceUnavailableError extends AppError {
-  constructor(message: string, code = 'SERVICE_UNAVAILABLE') {
-    super(503, code, message);
-  }
+  capacityReached: (message = 'Registration capacity limit reached') =>
+    new AppError(503, 'CAPACITY_REACHED', message),
+};
+
+export function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<unknown>
+): RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
 }

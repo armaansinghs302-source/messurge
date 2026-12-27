@@ -1,188 +1,131 @@
-import { AdminRoleName, UserStatus } from '@prisma/client';
-import { NextFunction, Request, Response } from 'express';
-import jwt, { SignOptions } from 'jsonwebtoken';
-import { env } from '../config/env.js';
-import { prisma } from '../config/prisma.js';
-import { ForbiddenError, UnauthorizedError } from '../utils/errors.js';
+import type { NextFunction, Request, Response } from 'express';
+import { UserRole, UserStatus } from '@prisma/client';
+import { prisma } from '../config/db';
+import { verifyAccessToken } from '../utils/jwt';
+import { Errors } from '../utils/errors';
 
-export interface AuthUserContext {
+export interface AuthContext {
   userId: string;
+  email: string;
+  role: UserRole;
   sessionId: string;
-  emailVerified: boolean;
+  ipAddress: string;
 }
 
-export interface AuthAdminContext {
-  adminUserId: string;
-  sessionId: string;
-  roleName: AdminRoleName;
-  permissions: string[];
-}
-
-export interface AuthenticatedRequest extends Request {
-  authUser?: AuthUserContext;
-  authAdmin?: AuthAdminContext;
-}
-
-interface UserJwtPayload {
-  sub: string;
-  sid: string;
-  typ: 'user';
-}
-
-interface AdminJwtPayload {
-  sub: string;
-  sid: string;
-  role: AdminRoleName;
-  typ: 'admin';
-}
-
-export function signUserAccessToken(userId: string, sessionId: string): string {
-  return jwt.sign({ sub: userId, sid: sessionId, typ: 'user' }, env.JWT_ACCESS_SECRET, {
-    audience: 'messurge-user',
-    issuer: 'messurge-api',
-    expiresIn: env.JWT_ACCESS_EXPIRES_IN as SignOptions['expiresIn'],
-  });
-}
-
-export function signUserRefreshToken(userId: string, sessionId: string, familyId: string): string {
-  return jwt.sign({ sub: userId, sid: sessionId, fid: familyId, typ: 'user_refresh' }, env.JWT_REFRESH_SECRET, {
-    audience: 'messurge-user-refresh',
-    issuer: 'messurge-api',
-    expiresIn: env.JWT_REFRESH_EXPIRES_IN as SignOptions['expiresIn'],
-  });
-}
-
-export function signAdminAccessToken(adminUserId: string, sessionId: string, role: AdminRoleName): string {
-  return jwt.sign(
-    { sub: adminUserId, sid: sessionId, role, typ: 'admin' },
-    env.ADMIN_JWT_ACCESS_SECRET,
-    {
-      audience: 'messurge-admin',
-      issuer: 'messurge-api',
-      expiresIn: env.ADMIN_JWT_ACCESS_EXPIRES_IN as SignOptions['expiresIn'],
-    },
-  );
-}
-
-export function signAdminRefreshToken(adminUserId: string, sessionId: string): string {
-  return jwt.sign({ sub: adminUserId, sid: sessionId, typ: 'admin_refresh' }, env.ADMIN_JWT_REFRESH_SECRET, {
-    audience: 'messurge-admin-refresh',
-    issuer: 'messurge-api',
-    expiresIn: env.ADMIN_JWT_REFRESH_EXPIRES_IN as SignOptions['expiresIn'],
-  });
-}
-
-export async function requireUserAuth(req: AuthenticatedRequest, _res: Response, next: NextFunction) {
-  try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      throw new UnauthorizedError('Missing or invalid Authorization header');
+declare global {
+  namespace Express {
+    interface Request {
+      auth?: AuthContext;
     }
-
-    const token = authHeader.slice('Bearer '.length).trim();
-    const decoded = jwt.verify(token, env.JWT_ACCESS_SECRET, {
-      audience: 'messurge-user',
-      issuer: 'messurge-api',
-    }) as UserJwtPayload;
-
-    if (decoded.typ !== 'user' || !decoded.sub || !decoded.sid) {
-      throw new UnauthorizedError('Invalid access token');
-    }
-
-    const session = await prisma.userSession.findUnique({
-      where: { id: decoded.sid },
-      include: { user: true },
-    });
-
-    if (!session || session.userId !== decoded.sub || session.isRevoked || session.expiresAt < new Date()) {
-      throw new UnauthorizedError('Session is expired or revoked');
-    }
-
-    if (
-      session.user.deletedAt ||
-      session.user.status === UserStatus.DELETED ||
-      session.user.status === UserStatus.SUSPENDED
-    ) {
-      throw new ForbiddenError('Account is suspended or deleted');
-    }
-
-    req.authUser = {
-      userId: session.userId,
-      sessionId: session.id,
-      emailVerified: session.user.emailVerified,
-    };
-
-    return next();
-  } catch (err) {
-    if (err instanceof UnauthorizedError || err instanceof ForbiddenError) {
-      return next(err);
-    }
-    return next(new UnauthorizedError('Invalid or expired authentication token'));
   }
 }
 
-export async function requireAdminAuth(req: AuthenticatedRequest, _res: Response, next: NextFunction) {
+export const ALL_ADMIN_ROLES: readonly UserRole[] = [
+  UserRole.SUPER_ADMIN,
+  UserRole.PAYMENT_ADMIN,
+  UserRole.CAMPAIGN_ADMIN,
+  UserRole.SUPPORT_ADMIN,
+];
+
+export function extractClientIp(req: Request): string {
+  const cfIp = req.headers['cf-connecting-ip'];
+  if (typeof cfIp === 'string' && cfIp.trim().length > 0) {
+    return cfIp.trim();
+  }
+
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim().length > 0) {
+    return forwarded.split(',')[0].trim();
+  }
+
+  return req.ip || req.socket.remoteAddress || '0.0.0.0';
+}
+
+function extractBearerToken(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (!header || typeof header !== 'string') return null;
+  const [scheme, token] = header.split(' ');
+  if (scheme?.toLowerCase() !== 'bearer' || !token) return null;
+  return token.trim();
+}
+
+export async function requireAuth(
+  req: Request,
+  _res: Response,
+  next: NextFunction
+): Promise<void> {
   try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      throw new UnauthorizedError('Admin authentication required');
+    const token = extractBearerToken(req);
+    if (!token) {
+      throw Errors.unauthorized('Missing authorization token', 'MISSING_TOKEN');
     }
 
-    const token = authHeader.slice('Bearer '.length).trim();
-    const decoded = jwt.verify(token, env.ADMIN_JWT_ACCESS_SECRET, {
-      audience: 'messurge-admin',
-      issuer: 'messurge-api',
-    }) as AdminJwtPayload;
+    const payload = verifyAccessToken(token);
 
-    if (decoded.typ !== 'admin' || !decoded.sub || !decoded.sid) {
-      throw new UnauthorizedError('Invalid admin token');
-    }
-
-    const session = await prisma.adminSession.findUnique({
-      where: { id: decoded.sid },
-      include: {
-        adminUser: {
-          include: {
-            role: {
-              include: { permissions: true },
-            },
+    const session = await prisma.session.findUnique({
+      where: { id: payload.sid },
+      select: {
+        id: true,
+        userId: true,
+        revokedAt: true,
+        expiresAt: true,
+        user: {
+          select: {
+            id: true,
+            email: true,
+            role: true,
+            status: true,
           },
         },
       },
     });
 
-    if (!session || session.adminUserId !== decoded.sub || session.isRevoked || session.expiresAt < new Date()) {
-      throw new UnauthorizedError('Admin session is expired or revoked');
+    if (
+      !session ||
+      session.userId !== payload.sub ||
+      session.revokedAt !== null ||
+      session.expiresAt <= new Date()
+    ) {
+      throw Errors.unauthorized('Session is invalid or expired', 'SESSION_INVALID');
     }
 
-    if (!session.adminUser.isActive) {
-      throw new ForbiddenError('Admin account is disabled');
+    if (session.user.status !== UserStatus.ACTIVE) {
+      throw Errors.forbidden('Account is suspended or inactive', 'ACCOUNT_INACTIVE');
     }
 
-    req.authAdmin = {
-      adminUserId: session.adminUserId,
+    req.auth = {
+      userId: session.user.id,
+      email: session.user.email,
+      role: session.user.role,
       sessionId: session.id,
-      roleName: session.adminUser.role.name,
-      permissions: session.adminUser.role.permissions.map((p) => p.permission),
+      ipAddress: extractClientIp(req),
     };
 
-    return next();
+    next();
   } catch (err) {
-    if (err instanceof UnauthorizedError || err instanceof ForbiddenError) {
-      return next(err);
-    }
-    return next(new UnauthorizedError('Invalid or expired admin token'));
+    next(err);
   }
 }
 
-export function requireAdminPermission(permission: string) {
-  return (req: AuthenticatedRequest, _res: Response, next: NextFunction) => {
-    if (!req.authAdmin) {
-      return next(new UnauthorizedError('Admin authentication required'));
+export function requireRoles(...allowedRoles: UserRole[]) {
+  return (req: Request, _res: Response, next: NextFunction): void => {
+    if (!req.auth) {
+      next(Errors.unauthorized());
+      return;
     }
-    if (!req.authAdmin.permissions.includes(permission)) {
-      return next(new ForbiddenError(`Missing required admin permission: ${permission}`));
+
+    if (!allowedRoles.includes(req.auth.role)) {
+      next(
+        Errors.forbidden(
+          'Insufficient role permissions for this operation',
+          'ROLE_FORBIDDEN'
+        )
+      );
+      return;
     }
-    return next();
+
+    next();
   };
 }
+
+export const requireAdmin = requireRoles(...ALL_ADMIN_ROLES);

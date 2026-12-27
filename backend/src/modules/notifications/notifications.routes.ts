@@ -1,85 +1,169 @@
-import { paramStr } from '../../utils/params.js';
 import { Router } from 'express';
 import { z } from 'zod';
-import { withSystemRls } from '../../config/prisma.js';
-import { AuthenticatedRequest, requireUserAuth } from '../../middleware/auth.js';
-import { validateBody } from '../../middleware/validate.js';
-import { NotFoundError } from '../../utils/errors.js';
+import { prisma } from '../../config/db';
+import { env } from '../../config/env';
+import { requireAuth } from '../../middleware/auth';
+import { writeActionLimiter } from '../../middleware/rateLimit';
+import { asyncHandler, Errors } from '../../utils/errors';
+import {
+  listUserNotifications,
+  markAllNotificationsRead,
+  markNotificationRead,
+} from './notification.service';
 
-const router = Router();
+export const notificationsRouter = Router();
 
-const deviceTokenSchema = z.object({
-  token: z.string().min(10).max(512),
-  platform: z.enum(['ANDROID', 'WEB']).optional().default('ANDROID'),
+notificationsRouter.use(requireAuth);
+
+const listQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(20),
+  unreadOnly: z
+    .enum(['true', 'false'])
+    .optional()
+    .transform((v) => v === 'true'),
 });
 
-router.get('/', requireUserAuth, async (req: AuthenticatedRequest, res, next) => {
-  try {
-    const userId = req.authUser!.userId;
-    const notifications = await withSystemRls((tx) =>
-      tx.notification.findMany({
-        where: { userId },
-        orderBy: { createdAt: 'desc' },
-        take: 50,
-      }),
-    );
-    const unreadCount = notifications.filter((n) => !n.isRead).length;
-    return res.json({ success: true, data: { unreadCount, items: notifications } });
-  } catch (err) {
-    return next(err);
-  }
+const fcmTokenSchema = z.object({
+  fcmToken: z.string().trim().min(16).max(512),
 });
 
-router.post('/:id/read', requireUserAuth, async (req: AuthenticatedRequest, res, next) => {
-  try {
-    const userId = req.authUser!.userId;
-    await withSystemRls(async (tx) => {
-      const updated = await tx.notification.updateMany({
-        where: { id: paramStr(req.params.id), userId },
-        data: { isRead: true },
-      });
-      if (updated.count === 0) throw new NotFoundError('Notification not found');
-    });
-    return res.json({ success: true, data: { read: true } });
-  } catch (err) {
-    return next(err);
-  }
-});
+const uuidParamSchema = z.string().uuid('Invalid notification ID');
 
-router.post('/read-all', requireUserAuth, async (req: AuthenticatedRequest, res, next) => {
-  try {
-    const userId = req.authUser!.userId;
-    await withSystemRls((tx) =>
-      tx.notification.updateMany({
-        where: { userId, isRead: false },
-        data: { isRead: true },
-      }),
-    );
-    return res.json({ success: true, data: { readAll: true } });
-  } catch (err) {
-    return next(err);
-  }
-});
+// GET /api/v1/notifications
+notificationsRouter.get(
+  '/',
+  asyncHandler(async (req, res) => {
+    const query = listQuerySchema.parse(req.query);
+    const userId = req.auth!.userId;
 
-router.post(
-  '/device-token',
-  requireUserAuth,
-  validateBody(deviceTokenSchema),
-  async (req: AuthenticatedRequest, res, next) => {
-    try {
-      const userId = req.authUser!.userId;
-      const tokenRecord = await withSystemRls((tx) =>
-        tx.deviceToken.upsert({
-          where: { token: req.body.token },
-          update: { userId, platform: req.body.platform, isActive: true },
-          create: { userId, token: req.body.token, platform: req.body.platform, isActive: true },
-        }),
+    if (!query.unreadOnly) {
+      const result = await listUserNotifications(
+        userId,
+        query.page,
+        query.limit
       );
-      return res.json({ success: true, data: tokenRecord });
-    } catch (err) {
-      return next(err);
+      res.json({ ok: true, data: result });
+      return;
     }
-  },
+
+    const skip = (query.page - 1) * query.limit;
+    const whereClause = { userId, isRead: false };
+
+    const [items, total] = await Promise.all([
+      prisma.notification.findMany({
+        where: whereClause,
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: query.limit,
+      }),
+      prisma.notification.count({ where: whereClause }),
+    ]);
+
+    res.json({
+      ok: true,
+      data: {
+        items,
+        unreadCount: total,
+        pagination: {
+          page: query.page,
+          limit: query.limit,
+          total,
+          totalPages: Math.ceil(total / query.limit),
+        },
+      },
+    });
+  })
 );
 
-export const notificationsRouter = router;
+// POST /api/v1/notifications/read-all
+notificationsRouter.post(
+  '/read-all',
+  writeActionLimiter,
+  asyncHandler(async (req, res) => {
+    const updatedCount = await markAllNotificationsRead(req.auth!.userId);
+    res.json({
+      ok: true,
+      data: { updatedCount },
+    });
+  })
+);
+
+// POST /api/v1/notifications/fcm-token
+notificationsRouter.post(
+  '/fcm-token',
+  writeActionLimiter,
+  asyncHandler(async (req, res) => {
+    const { fcmToken } = fcmTokenSchema.parse(req.body);
+
+    await prisma.user.update({
+      where: { id: req.auth!.userId },
+      data: { fcmToken },
+    });
+
+    res.json({
+      ok: true,
+      data: {
+        registered: true,
+        pushConfigured: env.hasFcm,
+      },
+    });
+  })
+);
+
+// DELETE /api/v1/notifications/fcm-token
+notificationsRouter.delete(
+  '/fcm-token',
+  writeActionLimiter,
+  asyncHandler(async (req, res) => {
+    await prisma.user.update({
+      where: { id: req.auth!.userId },
+      data: { fcmToken: null },
+    });
+
+    res.json({
+      ok: true,
+      data: { cleared: true },
+    });
+  })
+);
+
+// PATCH /api/v1/notifications/:id/read
+notificationsRouter.patch(
+  '/:id/read',
+  writeActionLimiter,
+  asyncHandler(async (req, res) => {
+    const id = uuidParamSchema.parse(String(req.params.id));
+    const updated = await markNotificationRead(req.auth!.userId, id);
+
+    if (!updated) {
+      throw Errors.notFound('Notification not found', 'NOTIFICATION_NOT_FOUND');
+    }
+
+    res.json({
+      ok: true,
+      data: { id, isRead: true },
+    });
+  })
+);
+
+// DELETE /api/v1/notifications/:id
+notificationsRouter.delete(
+  '/:id',
+  writeActionLimiter,
+  asyncHandler(async (req, res) => {
+    const id = uuidParamSchema.parse(String(req.params.id));
+    const result = await prisma.notification.deleteMany({
+      where: { id, userId: req.auth!.userId },
+    });
+
+    if (result.count === 0) {
+      throw Errors.notFound('Notification not found', 'NOTIFICATION_NOT_FOUND');
+    }
+
+    res.json({
+      ok: true,
+      data: { deleted: true, id },
+    });
+  })
+);
