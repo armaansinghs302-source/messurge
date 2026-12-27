@@ -1,0 +1,50 @@
+export const openApiSpec = {
+  openapi: '3.0.3',
+  info: {
+    title: 'MESSURGE Platform API',
+    version: '1.0.0',
+    description:
+      'Production-minded Instagram profile discovery and promotion API featuring a shared points wallet, immutable ledger, 0-100 MESSURGE Score ranking engine, GPay manual reconciliation workflow, and RBAC-protected administration.',
+  },
+  servers: [{ url: '/api/v1', description: 'API v1' }],
+  components: {
+    securitySchemes: {
+      UserBearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' },
+      AdminBearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' },
+    },
+  },
+  paths: {
+    '/health': { get: { summary: 'System health check', responses: { '200': { description: 'Healthy' } } } },
+    '/auth/register': { post: { summary: 'Register MESSURGE account', responses: { '201': { description: 'Created' } } } },
+    '/auth/login': { post: { summary: 'Login customer account', responses: { '200': { description: 'Authenticated' } } } },
+    '/auth/verify-email': { post: { summary: 'Verify email token', responses: { '200': { description: 'Verified' } } } },
+    '/auth/refresh': { post: { summary: 'Rotate refresh token', responses: { '200': { description: 'Rotated' } } } },
+    '/auth/forgot-password': { post: { summary: 'Request password reset token', responses: { '200': { description: 'Dispatched' } } } },
+    '/auth/reset-password': { post: { summary: 'Reset password using token', responses: { '200': { description: 'Updated' } } } },
+    '/auth/logout': { post: { summary: 'Logout current session', security: [{ UserBearerAuth: [] }], responses: { '200': { description: 'Logged out' } } } },
+    '/users/me': {
+      get: { summary: 'Get authenticated user profile & wallet summary', security: [{ UserBearerAuth: [] }], responses: { '200': { description: 'OK' } } },
+      patch: { summary: 'Update profile preferences', security: [{ UserBearerAuth: [] }], responses: { '200': { description: 'Updated' } } },
+      delete: { summary: 'Delete account and anonymize PII', security: [{ UserBearerAuth: [] }], responses: { '200': { description: 'Deleted' } } },
+    },
+    '/instagram-accounts': {
+      get: { summary: 'List user linked Instagram profiles (up to 3 default)', security: [{ UserBearerAuth: [] }], responses: { '200': { description: 'OK' } } },
+      post: { summary: 'Link new Instagram profile using safe bio verification code (no password)', security: [{ UserBearerAuth: [] }], responses: { '201': { description: 'Created' } } },
+    },
+    '/instagram-accounts/{id}/verify-manual': { post: { summary: 'Confirm manual bio verification code', security: [{ UserBearerAuth: [] }], responses: { '200': { description: 'Verified' } } } },
+    '/instagram-accounts/{id}/set-primary': { post: { summary: 'Set primary Instagram profile', security: [{ UserBearerAuth: [] }], responses: { '200': { description: 'Updated' } } } },
+    '/instagram-accounts/{id}/analytics': { post: { summary: 'Get isolated profile analytics', security: [{ UserBearerAuth: [] }], responses: { '200': { description: 'OK' } } } },
+    '/wallet': { get: { summary: 'Get single shared points wallet across all IG profiles', security: [{ UserBearerAuth: [] }], responses: { '200': { description: 'OK' } } } },
+    '/wallet/transactions': { get: { summary: 'List immutable wallet ledger transactions', security: [{ UserBearerAuth: [] }], responses: { '200': { description: 'OK' } } } },
+    '/discovery': { get: { summary: 'Get ranked & fair-rotated discovery feed with 0-100 MESSURGE Score', security: [{ UserBearerAuth: [] }], responses: { '200': { description: 'OK' } } } },
+    '/discovery/sessions/start': { post: { summary: 'Start timed discovery view session', security: [{ UserBearerAuth: [] }], responses: { '201': { description: 'Started' } } } },
+    '/discovery/profiles/{id}/visit': { post: { summary: 'Track genuine visit or Instagram link open', security: [{ UserBearerAuth: [] }], responses: { '200': { description: 'Recorded' } } } },
+    '/rewards/claim': { post: { summary: 'Validate timed session and credit shared wallet points', security: [{ UserBearerAuth: [] }], responses: { '200': { description: 'Credited' } } } },
+    '/packages': { get: { summary: 'List configurable promotion packages', responses: { '200': { description: 'OK' } } } },
+    '/campaigns/create-with-points': { post: { summary: 'Spend shared wallet points to promote selected IG profile', security: [{ UserBearerAuth: [] }], responses: { '201': { description: 'Activated' } } } },
+    '/payments/orders': { post: { summary: 'Create pending payment order (GPay UPI / Gateway / Play Billing)', security: [{ UserBearerAuth: [] }], responses: { '201': { description: 'Order created' } } } },
+    '/payments/orders/{id}/submit-utr': { post: { summary: 'Submit GPay UPI reference for admin reconciliation', security: [{ UserBearerAuth: [] }], responses: { '200': { description: 'Awaiting verification' } } } },
+    '/admin/auth/login': { post: { summary: 'Admin panel login (isolated JWT + optional MFA)', responses: { '200': { description: 'Authenticated' } } } },
+    '/admin/payments/{id}/approve': { post: { summary: 'Verify GPay order and automatically activate campaign', security: [{ AdminBearerAuth: [] }], responses: { '200': { description: 'Approved & activated' } } } },
+  },
+};

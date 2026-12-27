@@ -1,0 +1,53 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: messurge_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-messurge_owner}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-messurge_local_dev_pw_2026}
+      POSTGRES_DB: ${POSTGRES_DB:-messurge_dev}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - messurge_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-messurge_owner} -d ${POSTGRES_DB:-messurge_dev}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: messurge_backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../.env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-messurge_owner}:${POSTGRES_PASSWORD:-messurge_local_dev_pw_2026}@postgres:5432/${POSTGRES_DB:-messurge_dev}?schema=public
+      PORT: 4000
+    ports:
+      - "4000:4000"
+    profiles: ["full"]
+
+  admin:
+    build:
+      context: ../admin
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:4000/api/v1}
+    container_name: messurge_admin
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "5173:80"
+    profiles: ["full"]
+
+volumes:
+  messurge_pgdata:

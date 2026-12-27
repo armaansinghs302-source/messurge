@@ -1,0 +1,6 @@
+-keep class com.messurge.app.data.remote.** { *; }
+-keep class com.messurge.app.data.local.** { *; }
+-keepattributes Signature
+-keepattributes *Annotation*
+-dontwarn okhttp3.**
+-dontwarn okio.**

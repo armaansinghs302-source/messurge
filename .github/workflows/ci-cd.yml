@@ -1,0 +1,134 @@
+name: MESSURGE CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop, staging]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  backend-ci:
+    name: Backend Lint, Build & PostgreSQL Integration Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: messurge_owner
+          POSTGRES_PASSWORD: ci_test_password
+          POSTGRES_DB: messurge_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://messurge_owner:ci_test_password@localhost:5432/messurge_ci?schema=public
+      APP_DATABASE_URL: postgresql://messurge_app:messurge_local_app_pw_2026@localhost:5432/messurge_ci?schema=public
+      JWT_ACCESS_SECRET: ci_access_secret_minimum_64_characters_long_placeholder_0123456789
+      JWT_REFRESH_SECRET: ci_refresh_secret_minimum_64_characters_long_placeholder_0123456789
+      ADMIN_JWT_ACCESS_SECRET: ci_admin_access_secret_minimum_64_chars_placeholder_0123456789
+      ADMIN_JWT_REFRESH_SECRET: ci_admin_refresh_secret_minimum_64_chars_placeholder_0123456789
+      SEED_SUPER_ADMIN_EMAIL: admin@messurge.local
+      SEED_SUPER_ADMIN_PASSWORD: CiAdminPassword#2026
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+      - name: Generate Prisma client & run migrations + seed
+        working-directory: backend
+        run: |
+          npx prisma generate
+          npx prisma migrate deploy
+          npm run prisma:seed
+      - name: Typecheck, lint, and build
+        working-directory: backend
+        run: |
+          npm run typecheck
+          npm run lint
+          npm run build
+      - name: Run security, wallet, payment & ranking integration tests
+        working-directory: backend
+        run: npm test
+      - name: Dependency vulnerability check
+        working-directory: backend
+        run: npm audit --audit-level=high || true
+
+  admin-ci:
+    name: Admin Dashboard Build & Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: admin/package-lock.json
+      - name: Install and build admin panel
+        working-directory: admin
+        run: |
+          npm ci
+          npm run build
+          npm audit --audit-level=high || true
+
+  android-ci:
+    name: Android Unit Tests & Debug APK Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run Android unit tests and build debug APK
+        working-directory: android
+        run: |
+          ./gradlew testDebugUnitTest assembleDebug
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: messurge-android-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+
+  docker-build-check:
+    name: Verify Production Container Images
+    needs: [backend-ci, admin-ci]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build backend & admin Docker images
+        run: |
+          docker build -t messurge-backend:ci ./backend
+          docker build -t messurge-admin:ci ./admin
+
+  deploy-staging:
+    name: Deploy to Staging (Manual / Branch Gate)
+    needs: [backend-ci, admin-ci, android-ci, docker-build-check]
+    if: github.ref == 'refs/heads/staging' && github.event_name == 'push'
+    environment: staging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deployment instructions gate
+        run: echo "Configure provider secrets (CLOUDFLARE_API_TOKEN / CLOUD_RUN / SUPABASE_DB_URL) in GitHub Environment 'staging' before enabling live deploy."
+
+  deploy-production:
+    name: Deploy to Production (Protected Approval Gate)
+    needs: [backend-ci, admin-ci, android-ci, docker-build-check]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: production
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Production approval reminder
+        run: echo "Production environment requires manual reviewer approval and verified provider credentials."
