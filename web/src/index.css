@@ -1,0 +1,11 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html, body {
+    background-color: #06080d;
+    color: #f1f5f9;
+    -webkit-tap-highlight-color: transparent;
+  }
+}

@@ -1,3 +1,4 @@
+import compression from 'compression';
 import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
@@ -57,6 +58,7 @@ export function createApp() {
   );
 
   // Tight payload caps protect free-tier RAM (512 MB on Render)
+  app.use(compression());
   app.use(express.json({ limit: '16kb' }));
   app.use(express.urlencoded({ extended: false, limit: '16kb' }));
 
