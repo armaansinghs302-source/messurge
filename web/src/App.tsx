@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Compass, Download, Flame, Home, User, Wallet, X } from 'lucide-react';
+import { BookOpen, Compass, Download, Flame, Home, User, Wallet, X } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { SigmaIcon } from './components/BrandMark';
 import { AuthPage } from './pages/AuthPage';
@@ -8,6 +8,7 @@ import { DiscoverPage } from './pages/DiscoverPage';
 import { BoostPage } from './pages/BoostPage';
 import { WalletPage } from './pages/WalletPage';
 import { AccountPage } from './pages/AccountPage';
+import { CoinTransferCard } from './components/CoinTransferCard';
 
 type Tab = 'home' | 'discover' | 'boost' | 'wallet' | 'account';
 
@@ -21,6 +22,7 @@ function Shell() {
   const [tab, setTab] = useState<Tab>('home');
   const [toast, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [walletKey, setWalletKey] = useState(0);
 
   useEffect(() => {
     const onBeforeInstall = (e: Event) => {
@@ -79,7 +81,7 @@ function Shell() {
 
   const navItems: { id: Tab; label: string; icon: typeof Home }[] = [
     { id: 'home', label: 'Home', icon: Home },
-    { id: 'discover', label: 'Discover', icon: Compass },
+    { id: 'discover', label: 'Earn', icon: Compass },
     { id: 'boost', label: 'Boost', icon: Flame },
     { id: 'wallet', label: 'Wallet', icon: Wallet },
     { id: 'account', label: 'Account', icon: User },
@@ -99,6 +101,14 @@ function Shell() {
             </div>
           </div>
           <div className="flex items-center gap-2">
+            <a
+              href="/guidelines.html"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-2 py-1 rounded-lg bg-white/5 border border-white/10 text-[11px] text-sky-300 flex items-center gap-1"
+            >
+              <BookOpen className="w-3 h-3" /> Rules
+            </a>
             {installPrompt && (
               <button
                 onClick={handleInstall}
@@ -126,7 +136,12 @@ function Shell() {
           {tab === 'home' && <HomePage onJump={setTab} onNotify={notify} />}
           {tab === 'discover' && <DiscoverPage onNotify={notify} />}
           {tab === 'boost' && <BoostPage onNotify={notify} />}
-          {tab === 'wallet' && <WalletPage onNotify={notify} />}
+          {tab === 'wallet' && (
+            <div className="space-y-4">
+              <CoinTransferCard onNotify={notify} onTransferred={() => setWalletKey((k) => k + 1)} />
+              <WalletPage key={walletKey} onNotify={notify} />
+            </div>
+          )}
           {tab === 'account' && <AccountPage onNotify={notify} />}
         </main>
 
