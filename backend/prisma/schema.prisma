@@ -40,6 +40,10 @@ enum WalletTransactionType {
   ADMIN_CREDIT
   ADMIN_DEBIT
   REFUND
+  FOLLOW_REWARD
+  TRANSFER_IN
+  TRANSFER_OUT
+  PENALTY_DEBIT
 }
 
 enum WalletTransactionStatus {
@@ -129,6 +133,8 @@ model User {
   referredByUserId       String?
   fcmToken               String?
   lastLoginAt            DateTime?
+  trustScore             Int        @default(50)
+  completedFollowsCount  Int        @default(0)
   createdAt              DateTime   @default(now())
   updatedAt              DateTime   @updatedAt
 
@@ -148,7 +154,9 @@ model User {
   assignedTickets   SupportTicket[]     @relation("TicketAssignee")
   supportMessages   SupportMessage[]
   reviewedPayments  PaymentOrder[]      @relation("PaymentReviewer")
-  auditLogs         AuditLog[]
+  auditLogs          AuditLog[]
+  followTasks        FollowTask[]        @relation("FollowTaskWorker")
+  flaggedFollowTasks FollowTask[]        @relation("FollowTaskFlagger")
 
   @@index([status, createdAt])
   @@index([role])
@@ -197,6 +205,7 @@ model InstagramAccount {
   user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
   campaigns       Campaign[]
   discoveryEvents DiscoveryEvent[]
+  followTasks     FollowTask[]
 
   @@index([userId, status])
   @@index([isOptedIn, status, messurgeScore])
@@ -327,6 +336,7 @@ model Campaign {
   package          PromotionalPackage? @relation(fields: [packageId], references: [id], onDelete: SetNull)
   paymentOrder     PaymentOrder?
   discoveryEvents  DiscoveryEvent[]
+  followTasks      FollowTask[]
 
   @@index([status, endsAt])
   @@index([userId, createdAt])
@@ -454,4 +464,40 @@ model SystemSetting {
   description      String?
   updatedByAdminId String?
   updatedAt        DateTime @updatedAt
+}
+
+
+enum FollowTaskStatus {
+  STARTED
+  COMPLETED
+  FLAGGED
+  REJECTED
+}
+
+model FollowTask {
+  id                 String           @id @default(uuid())
+  userId             String
+  targetInstagramId  String
+  campaignId         String?
+  followerIgUsername String?
+  status             FollowTaskStatus @default(STARTED)
+  requiresScreenshot Boolean          @default(false)
+  screenshotUrl      String?
+  pointsAwarded      Int              @default(0)
+  startedAt          DateTime         @default(now())
+  completedAt        DateTime?
+  flaggedAt          DateTime?
+  flaggedByUserId    String?
+  flagReason         String?
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+
+  user            User             @relation("FollowTaskWorker", fields: [userId], references: [id], onDelete: Cascade)
+  flaggedByUser   User?            @relation("FollowTaskFlagger", fields: [flaggedByUserId], references: [id], onDelete: SetNull)
+  targetInstagram InstagramAccount @relation(fields: [targetInstagramId], references: [id], onDelete: Cascade)
+  campaign        Campaign?        @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, targetInstagramId])
+  @@index([targetInstagramId, status, completedAt])
+  @@index([userId, status])
 }

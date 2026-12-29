@@ -8,6 +8,7 @@ import { redis } from './config/redis';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
 import { globalApiLimiter } from './middleware/rateLimit';
 import { adminRouter } from './modules/admin/admin.routes';
+import { followTasksRouter } from './modules/followTasks/followTasks.routes';
 import { authRouter } from './modules/auth/auth.routes';
 import { campaignsRouter } from './modules/campaigns/campaigns.routes';
 import { discoverRouter } from './modules/discover/discover.routes';
@@ -59,7 +60,7 @@ export function createApp() {
 
   // Tight payload caps protect free-tier RAM (512 MB on Render)
   app.use(compression());
-  app.use(express.json({ limit: '16kb' }));
+  app.use(express.json({ limit: '512kb' }));
   app.use(express.urlencoded({ extended: false, limit: '16kb' }));
 
   // Lightweight liveness & dependency health endpoint (used by Render & keep-alive cron)
@@ -115,6 +116,7 @@ export function createApp() {
   app.use('/api/v1/notifications', notificationsRouter);
   app.use('/api/v1/support', supportRouter);
   app.use('/api/v1/admin', adminRouter);
+  app.use('/api/v1/follow-tasks', followTasksRouter);
 
   // 404 & centralized safe error formatter
   app.use(notFoundHandler);

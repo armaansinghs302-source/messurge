@@ -20,7 +20,7 @@ interface LockedWalletRow {
 export interface WalletCreditInput {
   userId: string;
   amount: number;
-  type: 'DISCOVERY_REWARD' | 'REFERRAL_REWARD' | 'ADMIN_CREDIT' | 'REFUND';
+  type: 'DISCOVERY_REWARD' | 'REFERRAL_REWARD' | 'ADMIN_CREDIT' | 'REFUND' | 'FOLLOW_REWARD' | 'TRANSFER_IN';
   idempotencyKey: string;
   description: string;
   referenceType?: string;
@@ -32,7 +32,7 @@ export interface WalletCreditInput {
 export interface WalletDebitInput {
   userId: string;
   amount: number;
-  type: 'CAMPAIGN_SPEND' | 'ADMIN_DEBIT';
+  type: 'CAMPAIGN_SPEND' | 'ADMIN_DEBIT' | 'TRANSFER_OUT' | 'PENALTY_DEBIT';
   idempotencyKey: string;
   description: string;
   referenceType?: string;
@@ -108,6 +108,7 @@ export async function creditWalletTx(
   const newBalance = locked.balance + input.amount;
   const countAsEarned =
     input.type === WalletTransactionType.DISCOVERY_REWARD ||
+    input.type === WalletTransactionType.FOLLOW_REWARD ||
     input.type === WalletTransactionType.REFERRAL_REWARD ||
     input.type === WalletTransactionType.ADMIN_CREDIT;
 
@@ -394,4 +395,138 @@ export async function listWalletTransactions(
       totalPages: Math.ceil(total / safeLimit),
     },
   };
+}
+
+
+export async function applyPenaltyDebitTx(
+  tx: Prisma.TransactionClient,
+  params: {
+    userId: string;
+    maxPenalty: number;
+    idempotencyKey: string;
+    description: string;
+    referenceType?: string;
+    referenceId?: string;
+  }
+) {
+  const locked = await lockWalletForUpdate(tx, params.userId);
+  const actualDebit = Math.min(locked.balance, Math.max(0, params.maxPenalty));
+  if (actualDebit <= 0) {
+    return { deducted: 0, balance: locked.balance };
+  }
+  const result = await debitWalletTx(tx, {
+    userId: params.userId,
+    amount: actualDebit,
+    type: WalletTransactionType.PENALTY_DEBIT,
+    idempotencyKey: params.idempotencyKey,
+    description: params.description,
+    referenceType: params.referenceType,
+    referenceId: params.referenceId,
+  });
+  return { deducted: actualDebit, balance: result.balance };
+}
+
+export async function transferWalletPoints(params: {
+  senderUserId: string;
+  recipientIdentifier: string;
+  amount: number;
+  note?: string;
+}) {
+  if (!Number.isInteger(params.amount) || params.amount < 10) {
+    throw Errors.badRequest(
+      'Transfer amount must be an integer of at least 10 points',
+      'INVALID_TRANSFER_AMOUNT'
+    );
+  }
+
+  const rawTarget = params.recipientIdentifier.trim().replace(/^@+/, '').toLowerCase();
+  if (!rawTarget) {
+    throw Errors.badRequest(
+      'Enter recipient email or linked Instagram @username',
+      'RECIPIENT_REQUIRED'
+    );
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const sender = await tx.user.findUnique({
+      where: { id: params.senderUserId },
+      select: { id: true, email: true, displayName: true, trustScore: true },
+    });
+    if (!sender) {
+      throw Errors.notFound('Sender account not found', 'USER_NOT_FOUND');
+    }
+    if (sender.trustScore < 40) {
+      throw Errors.forbidden(
+        'Coin transfers require a Trust Score of at least 40',
+        'TRUST_SCORE_TOO_LOW'
+      );
+    }
+
+    let recipient = await tx.user.findFirst({
+      where: { email: { equals: rawTarget, mode: 'insensitive' } },
+      select: { id: true, email: true, displayName: true },
+    });
+
+    if (!recipient) {
+      const ig = await tx.instagramAccount.findFirst({
+        where: { username: { equals: rawTarget, mode: 'insensitive' } },
+        select: {
+          user: { select: { id: true, email: true, displayName: true } },
+        },
+      });
+      recipient = ig?.user ?? null;
+    }
+
+    if (!recipient) {
+      throw Errors.notFound(
+        'No MESSURGE user found for that email or Instagram username',
+        'RECIPIENT_NOT_FOUND'
+      );
+    }
+    if (recipient.id === sender.id) {
+      throw Errors.badRequest(
+        'You cannot transfer coins to the same MESSURGE account',
+        'SELF_TRANSFER_NOT_ALLOWED'
+      );
+    }
+
+    // Lock both wallets in deterministic order to avoid deadlocks
+    const orderedIds = [sender.id, recipient.id].sort();
+    for (const uid of orderedIds) {
+      await lockWalletForUpdate(tx, uid);
+    }
+
+    const transferKey = `transfer:${sender.id}:${recipient.id}:${Date.now()}`;
+    const cleanNote = params.note?.trim() ? ` (${params.note.trim().slice(0, 80)})` : '';
+
+    const debit = await debitWalletTx(tx, {
+      userId: sender.id,
+      amount: params.amount,
+      type: WalletTransactionType.TRANSFER_OUT,
+      idempotencyKey: `${transferKey}:out`,
+      description: `Sent ${params.amount} coins to ${recipient.displayName}${cleanNote}`,
+      referenceType: 'COIN_TRANSFER',
+      referenceId: recipient.id,
+    });
+
+    const credit = await creditWalletTx(tx, {
+      userId: recipient.id,
+      amount: params.amount,
+      type: WalletTransactionType.TRANSFER_IN,
+      idempotencyKey: `${transferKey}:in`,
+      description: `Received ${params.amount} coins from ${sender.displayName}${cleanNote}`,
+      referenceType: 'COIN_TRANSFER',
+      referenceId: sender.id,
+    });
+
+    return {
+      amount: params.amount,
+      senderBalance: debit.balance,
+      recipient: {
+        id: recipient.id,
+        displayName: recipient.displayName,
+      },
+      creditTransactionId: credit.transaction.id,
+    };
+  });
 }
