@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'crypto';
 import { Router } from 'express';
+import { commandCenterRouter } from './commandCenter.routes';
 import {
   FollowTaskStatus,
   InstagramAccountStatus,
@@ -18,6 +19,7 @@ import {
 } from '../wallet/wallet.service';
 
 export const followTasksRouter = Router();
+followTasksRouter.use('/admin/command-center', commandCenterRouter);
 
 const MIN_WAIT_SECONDS = 12;
 const DEFAULT_FOLLOW_REWARD = 10;
