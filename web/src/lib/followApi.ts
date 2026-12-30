@@ -62,6 +62,31 @@ export interface FollowerClaimItem {
   user: { displayName: string; trustScore: number };
 }
 
+export interface OfficialGiftStatus {
+  handle: string;
+  profileUrl: string;
+  minCoins: number;
+  maxCoins: number;
+  minWaitSeconds: number;
+  claimed: boolean;
+  amountAwarded: number | null;
+  claimedAt: string | null;
+}
+
+export interface StartOfficialGiftResponse {
+  giftToken: string;
+  handle: string;
+  profileUrl: string;
+  minWaitSeconds: number;
+  startedAt: string;
+}
+
+export interface ClaimOfficialGiftResponse {
+  pointsAwarded: number;
+  tier: 'STANDARD' | 'RARE' | 'JACKPOT';
+  balance: number;
+}
+
 export interface TransferCoinsResponse {
   amount: number;
   senderBalance: number;
@@ -136,6 +161,19 @@ export const followApi = {
     followRequest<TransferCoinsResponse>('/transfer-coins', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  getOfficialGift: () => followRequest<OfficialGiftStatus>('/official-gift'),
+
+  startOfficialGift: () =>
+    followRequest<StartOfficialGiftResponse>('/official-gift/start', {
+      method: 'POST',
+    }),
+
+  claimOfficialGift: (giftToken: string) =>
+    followRequest<ClaimOfficialGiftResponse>('/official-gift/claim', {
+      method: 'POST',
+      body: JSON.stringify({ giftToken }),
     }),
 };
 

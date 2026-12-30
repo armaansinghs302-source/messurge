@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from 'crypto';
 import { Router } from 'express';
 import {
   FollowTaskStatus,
@@ -588,3 +589,166 @@ followTasksRouter.post(
     }
   }
 );
+
+
+// === Official @messco.co Mystery Gift (25 - 100 random coins, 1x per user) ===
+const OFFICIAL_GIFT_HANDLE = 'messco.co';
+const OFFICIAL_GIFT_URL = 'https://instagram.com/messco.co';
+const OFFICIAL_GIFT_KEY_PREFIX = 'official_gift:messco.co:';
+const OFFICIAL_GIFT_SECRET =
+  process.env.JWT_ACCESS_SECRET || 'messurge-official-gift-signing-key';
+
+function signGiftToken(userId: string, startedAtMs: number): string {
+  const payload = Buffer.from(`${userId}:${startedAtMs}`).toString('base64url');
+  const sig = createHmac('sha256', OFFICIAL_GIFT_SECRET)
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyGiftToken(token: string, expectedUserId: string): number {
+  const parts = token.split('.');
+  if (parts.length !== 2) {
+    throw Errors.badRequest('Invalid gift session. Tap Follow @messco.co again.', 'INVALID_GIFT_TOKEN');
+  }
+  const [payload, sig] = parts;
+  const expectedSig = createHmac('sha256', OFFICIAL_GIFT_SECRET)
+    .update(payload)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) {
+    throw Errors.badRequest('Gift timer verification failed. Try again.', 'INVALID_GIFT_TOKEN');
+  }
+
+  const decoded = Buffer.from(payload, 'base64url').toString('utf8');
+  const [uid, tsStr] = decoded.split(':');
+  const startedAtMs = Number(tsStr);
+  if (uid !== expectedUserId || !Number.isFinite(startedAtMs)) {
+    throw Errors.badRequest('Gift session mismatch. Try again.', 'INVALID_GIFT_TOKEN');
+  }
+  return startedAtMs;
+}
+
+function rollRandomGiftCoins(): { amount: number; tier: 'STANDARD' | 'RARE' | 'JACKPOT' } {
+  const r = Math.random();
+  const pickStep5 = (min: number, max: number) => {
+    const steps = Math.floor((max - min) / 5) + 1;
+    return min + Math.floor(Math.random() * steps) * 5;
+  };
+  if (r < 0.6) return { amount: pickStep5(25, 50), tier: 'STANDARD' };
+  if (r < 0.9) return { amount: pickStep5(55, 75), tier: 'RARE' };
+  return { amount: pickStep5(80, 100), tier: 'JACKPOT' };
+}
+
+followTasksRouter.get('/official-gift', requireAuth, async (req, res, next) => {
+  try {
+    const userId = req.auth!.userId;
+    const existing = await prisma.walletTransaction.findUnique({
+      where: { idempotencyKey: `${OFFICIAL_GIFT_KEY_PREFIX}${userId}` },
+      select: { amount: true, createdAt: true },
+    });
+
+    res.json({
+      ok: true,
+      data: {
+        handle: OFFICIAL_GIFT_HANDLE,
+        profileUrl: OFFICIAL_GIFT_URL,
+        minCoins: 25,
+        maxCoins: 100,
+        minWaitSeconds: MIN_WAIT_SECONDS,
+        claimed: Boolean(existing),
+        amountAwarded: existing?.amount ?? null,
+        claimedAt: existing?.createdAt ?? null,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+followTasksRouter.post('/official-gift/start', requireAuth, async (req, res, next) => {
+  try {
+    const userId = req.auth!.userId;
+    const existing = await prisma.walletTransaction.findUnique({
+      where: { idempotencyKey: `${OFFICIAL_GIFT_KEY_PREFIX}${userId}` },
+      select: { id: true },
+    });
+    if (existing) {
+      throw Errors.badRequest(
+        'You already claimed the @messco.co Mystery Gift',
+        'GIFT_ALREADY_CLAIMED'
+      );
+    }
+
+    const startedAtMs = Date.now();
+    const giftToken = signGiftToken(userId, startedAtMs);
+
+    res.status(201).json({
+      ok: true,
+      data: {
+        giftToken,
+        handle: OFFICIAL_GIFT_HANDLE,
+        profileUrl: OFFICIAL_GIFT_URL,
+        minWaitSeconds: MIN_WAIT_SECONDS,
+        startedAt: new Date(startedAtMs).toISOString(),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+followTasksRouter.post('/official-gift/claim', requireAuth, async (req, res, next) => {
+  try {
+    const userId = req.auth!.userId;
+    const giftToken = String(req.body?.giftToken || '').trim();
+    if (!giftToken) {
+      throw Errors.badRequest('Start the @messco.co follow first', 'GIFT_TOKEN_REQUIRED');
+    }
+
+    const startedAtMs = verifyGiftToken(giftToken, userId);
+    const elapsedSeconds = Math.floor((Date.now() - startedAtMs) / 1000);
+    if (elapsedSeconds < MIN_WAIT_SECONDS) {
+      throw Errors.badRequest(
+        `Stay on @messco.co for ${MIN_WAIT_SECONDS - elapsedSeconds}s more to unlock your Mystery Gift`,
+        'TIMER_NOT_ELAPSED',
+        { remainingSeconds: MIN_WAIT_SECONDS - elapsedSeconds }
+      );
+    }
+
+    const roll = rollRandomGiftCoins();
+    const idempotencyKey = `${OFFICIAL_GIFT_KEY_PREFIX}${userId}`;
+
+    const walletResult = await prisma.$transaction((tx) =>
+      creditWalletTx(tx, {
+        userId,
+        amount: roll.amount,
+        type: WalletTransactionType.FOLLOW_REWARD,
+        idempotencyKey,
+        description: `Mystery Gift for following @${OFFICIAL_GIFT_HANDLE} (${roll.tier})`,
+        referenceType: 'OFFICIAL_GIFT',
+        referenceId: OFFICIAL_GIFT_HANDLE,
+      })
+    );
+
+    if (walletResult.duplicate) {
+      throw Errors.badRequest(
+        'You already claimed the @messco.co Mystery Gift',
+        'GIFT_ALREADY_CLAIMED'
+      );
+    }
+
+    res.json({
+      ok: true,
+      data: {
+        pointsAwarded: roll.amount,
+        tier: roll.tier,
+        balance: walletResult.balance,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});

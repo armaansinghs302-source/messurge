@@ -17,6 +17,7 @@ import {
   type FollowerClaimItem,
   type FollowFeedItem,
 } from '../lib/followApi';
+import { OfficialGiftCard } from '../components/OfficialGiftCard';
 
 interface Props {
   onNotify: (msg: string, err?: boolean) => void;
@@ -266,6 +267,9 @@ export function DiscoverPage({ onNotify }: Props) {
           </div>
         )}
       </section>
+
+      {/* Official @messco.co Mystery Gift */}
+      <OfficialGiftCard onNotify={onNotify} />
 
       {/* Sub-tabs */}
       <div className="grid grid-cols-2 gap-2 bg-[#0e131d] p-1 rounded-xl border border-white/10">
