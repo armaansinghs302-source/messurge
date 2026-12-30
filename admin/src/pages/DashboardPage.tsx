@@ -11,6 +11,7 @@ export interface DashboardPageProps {
   onTabChange?: (tab: AdminTab) => void;
   viewerRole?: UserRole;
   user?: AuthUser;
+  [key: string]: unknown;
 }
 
 const METRIC_META: Record<
