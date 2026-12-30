@@ -9,6 +9,24 @@ export interface DailyPoint {
   gifts: number;
 }
 
+export interface FullOverviewUser {
+  id: string;
+  displayName: string;
+  email: string;
+  role: string;
+  status: string;
+  emailVerified: boolean;
+  trustScore: number;
+  completedFollows: number;
+  balance: number;
+  totalEarned: number;
+  totalSpent: number;
+  instagramHandles: string[];
+  campaignsCount: number;
+  lastLoginAt: string | null;
+  createdAt: string;
+}
+
 export interface CommandCenterData {
   generatedAt: string;
   kpis: {
@@ -63,6 +81,7 @@ export interface CommandCenterData {
     balance: number;
     totalEarned: number;
   }>;
+  allUsers?: FullOverviewUser[];
   activityFeed: Array<{
     id: string;
     kind: 'SIGNUP' | 'PAYMENT' | 'FOLLOW' | 'GIFT' | 'TRANSFER' | 'FLAG';
@@ -99,7 +118,7 @@ export const commandApi = {
       `/follow-tasks/admin/verify-instagram/${encodeURIComponent(instagramId)}`,
       {
         method: 'POST',
-        body: JSON.stringify({ isOptedIn: true, reason: 'Verified from Command Grid' }),
+        body: JSON.stringify({ isOptedIn: true, reason: 'Verified from Full Overview' }),
       }
     ),
 };

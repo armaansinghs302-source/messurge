@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { AdminTab, AuthUser, UserRole } from '../lib/api';
 import { commandApi, type CommandCenterData, type DailyPoint } from '../lib/commandApi';
+import { FullOverviewModal } from '../components/FullOverviewModal';
 
 type ChartMetric = 'revenueInr' | 'users' | 'follows' | 'gifts';
 
@@ -274,6 +275,7 @@ export function DashboardPage(props: DashboardPageProps) {
   const [metric, setMetric] = useState<ChartMetric>('revenueInr');
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [fullOverviewOpen, setFullOverviewOpen] = useState(false);
 
   const load = useCallback(async (silent = false) => {
     if (silent) setRefreshing(true);
@@ -350,6 +352,13 @@ export function DashboardPage(props: DashboardPageProps) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => setFullOverviewOpen(true)}
+            disabled={!data}
+            className="btn text-xs py-1.5 px-4 font-bold text-slate-950 bg-gradient-to-r from-cyan-300 via-sky-400 to-emerald-300 shadow-lg shadow-cyan-400/30 hover:brightness-110"
+          >
+            ⚡ Full Overview
+          </button>
           {jump && (
             <>
               <button onClick={() => jump('payments')} className="btn-secondary text-xs py-1.5 px-3">
@@ -721,6 +730,18 @@ export function DashboardPage(props: DashboardPageProps) {
             )}
           </div>
         </section>
+      )}
+      {data && (
+        <FullOverviewModal
+          open={fullOverviewOpen}
+          onClose={() => setFullOverviewOpen(false)}
+          data={data}
+          refreshing={refreshing}
+          onRefresh={() => load(true)}
+          onQuickVerify={handleQuickVerify}
+          verifyingId={verifyingId}
+          onJump={jump}
+        />
       )}
     </div>
   );

@@ -5,7 +5,6 @@ import { requireAdmin, requireAuth } from '../../middleware/auth';
 export const commandCenterRouter = Router();
 
 function toDayKey(date: Date): string {
-  // Group buckets in IST (UTC+5:30) so daily charts match Indian business hours
   const ist = new Date(date.getTime() + 5.5 * 60 * 60 * 1000);
   return ist.toISOString().slice(0, 10);
 }
@@ -40,8 +39,10 @@ commandCenterRouter.get('/', requireAuth, requireAdmin, async (_req, res, next) 
           displayName: true,
           role: true,
           status: true,
+          emailVerified: true,
           trustScore: true,
           completedFollowsCount: true,
+          lastLoginAt: true,
           createdAt: true,
         },
       }),
@@ -67,7 +68,7 @@ commandCenterRouter.get('/', requireAuth, requireAdmin, async (_req, res, next) 
         },
       }),
       prisma.campaign.findMany({
-        select: { id: true, status: true, impressionsDelivered: true, createdAt: true },
+        select: { id: true, userId: true, status: true, impressionsDelivered: true, createdAt: true },
       }),
       prisma.paymentOrder.findMany({
         orderBy: { createdAt: 'desc' },
@@ -120,7 +121,18 @@ commandCenterRouter.get('/', requireAuth, requireAdmin, async (_req, res, next) 
     const userMap = new Map(users.map((u) => [u.id, u]));
     const walletMap = new Map(wallets.map((w) => [w.userId, w]));
 
-    // Build 7-day IST bucket map
+    const igByUser = new Map<string, string[]>();
+    for (const ig of igAccounts) {
+      const list = igByUser.get(ig.userId) ?? [];
+      list.push(ig.username);
+      igByUser.set(ig.userId, list);
+    }
+
+    const campaignsByUser = new Map<string, number>();
+    for (const c of campaigns) {
+      campaignsByUser.set(c.userId, (campaignsByUser.get(c.userId) ?? 0) + 1);
+    }
+
     const dayKeys: string[] = [];
     const buckets = new Map<
       string,
@@ -140,7 +152,6 @@ commandCenterRouter.get('/', requireAuth, requireAdmin, async (_req, res, next) 
       });
     }
 
-    // Users & Trust Score
     let newUsersToday = 0;
     let newUsers7d = 0;
     let trustSum = 0;
@@ -153,7 +164,6 @@ commandCenterRouter.get('/', requireAuth, requireAdmin, async (_req, res, next) 
       if (b) b.users += 1;
     }
 
-    // Payments & INR Earnings
     let totalRevenueMinor = 0;
     let revenue7dMinor = 0;
     let pendingRevenueMinor = 0;
@@ -177,7 +187,6 @@ commandCenterRouter.get('/', requireAuth, requireAdmin, async (_req, res, next) 
       }
     }
 
-    // Follow tasks
     let completedFollows = 0;
     let flaggedFollows = 0;
     for (const f of followTasks) {
@@ -192,7 +201,6 @@ commandCenterRouter.get('/', requireAuth, requireAdmin, async (_req, res, next) 
       }
     }
 
-    // Mystery Gifts (@messco.co) & Coin Economy
     let mysteryGiftsClaimed = 0;
     let mysteryGiftCoins = 0;
     for (const tx of walletTxs) {
@@ -222,7 +230,6 @@ commandCenterRouter.get('/', requireAuth, requireAdmin, async (_req, res, next) 
       (t) => String(t.status) === 'OPEN' || String(t.status) === 'IN_PROGRESS'
     ).length;
 
-    // Build merged real-time activity feed
     const rawActivity: Array<{
       id: string;
       kind: 'SIGNUP' | 'PAYMENT' | 'FOLLOW' | 'GIFT' | 'TRANSFER' | 'FLAG';
@@ -232,7 +239,7 @@ commandCenterRouter.get('/', requireAuth, requireAdmin, async (_req, res, next) 
       at: string;
     }> = [];
 
-    for (const u of users.slice(0, 8)) {
+    for (const u of users.slice(0, 10)) {
       rawActivity.push({
         id: `u:${u.id}`,
         kind: 'SIGNUP',
@@ -243,7 +250,7 @@ commandCenterRouter.get('/', requireAuth, requireAdmin, async (_req, res, next) 
       });
     }
 
-    for (const p of payments.slice(0, 8)) {
+    for (const p of payments.slice(0, 10)) {
       const owner = userMap.get(p.userId);
       const inr = Math.round(p.expectedAmountMinor / 100);
       rawActivity.push({
@@ -256,7 +263,7 @@ commandCenterRouter.get('/', requireAuth, requireAdmin, async (_req, res, next) 
       });
     }
 
-    for (const f of followTasks.slice(0, 10)) {
+    for (const f of followTasks.slice(0, 12)) {
       const owner = userMap.get(f.userId);
       const st = String(f.status);
       if (st === 'COMPLETED') {
@@ -264,7 +271,7 @@ commandCenterRouter.get('/', requireAuth, requireAdmin, async (_req, res, next) 
           id: `f:${f.id}`,
           kind: 'FOLLOW',
           title: `${f.followerIgUsername ? `@${f.followerIgUsername}` : owner?.displayName || 'User'} followed @${f.targetInstagram.username}`,
-          subtitle: `Follow-to-Earn verified`,
+          subtitle: 'Follow-to-Earn verified',
           badge: `+${f.pointsAwarded} COINS`,
           at: (f.completedAt || f.createdAt).toISOString(),
         });
@@ -280,7 +287,7 @@ commandCenterRouter.get('/', requireAuth, requireAdmin, async (_req, res, next) 
       }
     }
 
-    for (const tx of walletTxs.slice(0, 14)) {
+    for (const tx of walletTxs.slice(0, 16)) {
       const owner = userMap.get(tx.userId);
       if (tx.referenceType === 'OFFICIAL_GIFT') {
         rawActivity.push({
@@ -305,25 +312,34 @@ commandCenterRouter.get('/', requireAuth, requireAdmin, async (_req, res, next) 
 
     const activityFeed = rawActivity
       .sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime())
-      .slice(0, 16);
+      .slice(0, 24);
 
-    const topUsers = users
-      .map((u) => {
-        const w = walletMap.get(u.id);
-        return {
-          id: u.id,
-          displayName: u.displayName || u.email.split('@')[0],
-          email: u.email,
-          trustScore: u.trustScore,
-          completedFollows: u.completedFollowsCount,
-          balance: w?.balance ?? 0,
-          totalEarned: w?.totalEarned ?? 0,
-        };
-      })
+    const allUsers = users.slice(0, 200).map((u) => {
+      const w = walletMap.get(u.id);
+      return {
+        id: u.id,
+        displayName: u.displayName || u.email.split('@')[0],
+        email: u.email,
+        role: String(u.role),
+        status: String(u.status),
+        emailVerified: u.emailVerified,
+        trustScore: u.trustScore,
+        completedFollows: u.completedFollowsCount,
+        balance: w?.balance ?? 0,
+        totalEarned: w?.totalEarned ?? 0,
+        totalSpent: w?.totalSpent ?? 0,
+        instagramHandles: igByUser.get(u.id) ?? [],
+        campaignsCount: campaignsByUser.get(u.id) ?? 0,
+        lastLoginAt: u.lastLoginAt ? u.lastLoginAt.toISOString() : null,
+        createdAt: u.createdAt.toISOString(),
+      };
+    });
+
+    const topUsers = [...allUsers]
       .sort((a, b) => b.totalEarned + b.completedFollows * 10 - (a.totalEarned + a.completedFollows * 10))
       .slice(0, 6);
 
-    const pendingVerifications = unverifiedIg.slice(0, 6).map((ig) => {
+    const pendingVerifications = unverifiedIg.slice(0, 12).map((ig) => {
       const owner = userMap.get(ig.userId);
       return {
         id: ig.id,
@@ -335,7 +351,7 @@ commandCenterRouter.get('/', requireAuth, requireAdmin, async (_req, res, next) 
       };
     });
 
-    const recentPayments = payments.slice(0, 6).map((p) => {
+    const recentPayments = payments.slice(0, 25).map((p) => {
       const owner = userMap.get(p.userId);
       return {
         id: p.id,
@@ -381,6 +397,7 @@ commandCenterRouter.get('/', requireAuth, requireAdmin, async (_req, res, next) 
         pendingVerifications,
         recentPayments,
         topUsers,
+        allUsers,
         activityFeed,
       },
     });
