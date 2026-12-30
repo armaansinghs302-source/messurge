@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Download MESSURGE App | MESSCO</title>
+  <meta name="description" content="Install MESSURGE on Android or iPhone in one tap directly from messco.onrender.com. Grow real Instagram followers with Follow-to-Earn, Trust Scores, and instant boosts." />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://messco.onrender.com/download.html" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/favicon.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <meta name="theme-color" content="#06080d" />
+  <style>
+    :root {
+      --bg: #05070c; --surface: #0d121d; --border: #1d283d;
+      --text: #e6edf7; --muted: #93a4be; --accent: #38bdf8; --good: #34d399;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top center, #0e1c36 0%, var(--bg) 58%);
+      color: var(--text); line-height: 1.6; min-height: 100vh;
+      display: flex; align-items: center; justify-content: center; padding: 24px 16px;
+    }
+    .card {
+      width: 100%; max-width: 460px; background: var(--surface);
+      border: 1px solid var(--border); border-radius: 20px; padding: 28px 22px;
+      text-align: center; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+    .logo {
+      width: 72px; height: 72px; border-radius: 18px; margin: 0 auto 14px;
+      border: 1px solid rgba(56, 189, 248, 0.35); background: #06080d;
+      display: flex; align-items: center; justify-content: center; overflow: hidden;
+    }
+    .logo img { width: 54px; height: 54px; object-fit: contain; }
+    .badge {
+      display: inline-block; font-size: 0.72rem; letter-spacing: 0.16em;
+      text-transform: uppercase; color: var(--accent); margin-bottom: 6px;
+    }
+    h1 { font-size: 1.65rem; color: #fff; margin-bottom: 8px; }
+    .sub { font-size: 0.9rem; color: var(--muted); margin-bottom: 22px; }
+    .btn-primary {
+      width: 100%; padding: 13px 18px; border-radius: 12px; border: none;
+      background: var(--accent); color: #05070c; font-weight: 700; font-size: 0.96rem;
+      cursor: pointer; display: inline-block; text-decoration: none; margin-bottom: 10px;
+    }
+    .btn-secondary {
+      width: 100%; padding: 11px 18px; border-radius: 12px;
+      border: 1px solid var(--border); background: transparent; color: var(--text);
+      font-weight: 600; font-size: 0.88rem; display: inline-block; text-decoration: none;
+    }
+    .steps {
+      margin-top: 22px; text-align: left; background: #070b13;
+      border: 1px solid var(--border); border-radius: 14px; padding: 16px;
+      font-size: 0.84rem; color: var(--muted);
+    }
+    .steps h2 { font-size: 0.86rem; color: #fff; margin-bottom: 8px; }
+    .steps ol { padding-left: 18px; display: grid; gap: 6px; }
+    .steps strong { color: #fff; }
+    .meta {
+      margin-top: 16px; display: flex; justify-content: center; gap: 14px;
+      font-size: 0.78rem; color: var(--muted);
+    }
+    .meta a { color: var(--accent); text-decoration: none; }
+    #status { margin-top: 10px; font-size: 0.8rem; color: var(--good); min-height: 18px; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="logo"><img src="/favicon.png" alt="MESSURGE Sigma Logo" /></div>
+    <span class="badge">MESSCO Official Web App</span>
+    <h1>Install MESSURGE</h1>
+    <p class="sub">
+      Install directly to your home screen in 1 tap—no Play Store wait, no "unknown source" warning, always up to date.
+    </p>
+
+    <button id="installBtn" class="btn-primary" type="button">Install MESSURGE App</button>
+    <a class="btn-secondary" href="/">Open in Browser &rarr;</a>
+    <div id="status"></div>
+
+    <section class="steps">
+      <h2>Manual Install (if popup doesn't appear)</h2>
+      <ol>
+        <li><strong>Android Chrome:</strong> Tap the <strong>&vellip;</strong> menu (top right) &rarr; <strong>Install app</strong> (or <strong>Add to Home screen</strong>).</li>
+        <li><strong>iPhone / iPad Safari:</strong> Tap the <strong>Share</strong> icon &rarr; <strong>Add to Home Screen</strong>.</li>
+      </ol>
+    </section>
+
+    <div class="meta">
+      <a href="/guidelines.html">User Guidelines</a>
+      <span>&bull;</span>
+      <a href="/about.html">About MESSCO</a>
+    </div>
+  </main>
+
+  <script>
+    let deferredPrompt = null;
+    const btn = document.getElementById('installBtn');
+    const statusEl = document.getElementById('status');
+
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredPrompt = e;
+      btn.textContent = 'Install MESSURGE App (1-Tap)';
+    });
+
+    window.addEventListener('appinstalled', () => {
+      deferredPrompt = null;
+      statusEl.textContent = 'MESSURGE installed! Open it from your home screen.';
+    });
+
+    btn.addEventListener('click', async () => {
+      if (deferredPrompt) {
+        deferredPrompt.prompt();
+        const choice = await deferredPrompt.userChoice;
+        if (choice.outcome === 'accepted') {
+          statusEl.textContent = 'Installing MESSURGE to your home screen...';
+        }
+        deferredPrompt = null;
+      } else {
+        statusEl.textContent = 'Use Chrome menu (⋮) -> Install app, or tap Open in Browser above.';
+      }
+    });
+  </script>
+</body>
+</html>
